@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { approvalsOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay } from "../src/plan";
+import { approvalsOf, canDecline, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay } from "../src/plan";
 
 const who = { owner: "Alex", lead: "lead" };
 const RELAY = theRelay(who);
@@ -45,6 +45,12 @@ describe("the writes of the file of approvals, as the pane makes them", () => {
     expect(pressed(after, { kind: "decline", id: "a" }, tasks).declined).toEqual(["a"]);
     expect(sectionsOf(tasks, after)).toEqual({ ok: ["c"], waits: ["d"], ready: [], done: ["b"], turn: ["c"], declined: ["a"] });
     expect(sectionsOf(tasks, { ...after, declined: ["a", "b", "d"] })).toMatchObject({ ok: ["c"], waits: [], ready: [], done: [], declined: ["a", "b", "d"] });
+  });
+  it("«Отказ» shows on a task that waits for approval, not on an approved, done or refused one", () => {
+    const ids = tasks.filter((t) => canDecline(t, { ...w, declined: ["x"] })).map((t) => t.id);
+    expect(ids).toEqual(["d"]);
+    expect(canDecline(tasks[3]!, { ...w, declined: ["d"] })).toBe(false);
+    expect(sectionsOf(tasks, w).waits.every((id) => canDecline(tasks.find((t) => t.id === id)!, w))).toBe(true);
   });
   it("«Вернуть» takes it from declined only; «Утвердить» on a declined task takes it from declined too", () => {
     const no = { ...w, approved: ["c"], declined: ["a", "d"] };

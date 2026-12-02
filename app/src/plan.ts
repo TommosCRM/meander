@@ -52,6 +52,9 @@ export function liveOf(text: string): Live {
   return { at: aText(r.at), error: r.ok === false ? "GitHub не ответил" : "", tasks, ...(box ? { box } : {}) };
 }
 
+/** «Отказ» shows only on a task that waits for approval: not approved, not done, not refused. */
+export const canDecline = (t: Task, w: Words) => t.status !== "done" && !w.approved.includes(t.id) && !w.declined.includes(t.id);
+
 /** The sections of the pane, by its own rules. */
 export function sectionsOf(tasks: Task[], w: Words) {
   const byId = new Map(tasks.map((t) => [t.id, t]));

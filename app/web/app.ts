@@ -1,5 +1,5 @@
 // «План Tommos» on the phone: the pane's sections, rows and buttons, drawn from the look the server sends by SSE.
-import { sectionsOf, type Live, type Step, type Task, type Words } from "../src/plan";
+import { canDecline, sectionsOf, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type View = { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] };
 let view: View | null = null, chosen = "", told = "", beat = 0, saying = "";
@@ -58,7 +58,7 @@ function draw() {
         if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
         if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
         if (mine) b.push(button("Снять", "drop", t.id));
-        if (mine) b.push(button("Отказ", "decline", t.id));
+        if (canDecline(t, w)) b.push(button("Отказ", "decline", t.id));
       }
       if (b.length) h += `<div class="acts">${b.join("")}</div>`;
       h += "</div>";
