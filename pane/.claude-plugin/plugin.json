@@ -1,0 +1,6 @@
+{
+  "name": "the-plan",
+  "version": "0.1.0",
+  "description": "The plan of Tommos beside the chat: what waits for the owner's approval, what runs, what is done; the owner approves and orders",
+  "types": "./types/index.d.ts"
+}

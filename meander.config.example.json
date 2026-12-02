@@ -1,0 +1,15 @@
+{
+  "_": "Copy to ~/.config/meander/config.json (or set MEANDER_CONFIG) and fill in. Every part of Meander reads it.",
+  "planDir": "/path/to/your-repo/inbox/plan",
+  "approvalsFile": "approvals.json",
+  "owner": "Alex",
+  "leadSession": "lead",
+  "repo": "your-org/your-repo",
+  "repoDir": "/path/to/your-repo",
+  "taskOutputs": "/path/to/the/builders/outputs/",
+  "alarmFile": "/path/to/plan-alarm.txt",
+  "timeZone": "Europe/London",
+  "origin": "https://plan.example.com",
+  "rpId": "plan.example.com",
+  "courier": "/path/to/a/command/that/sends/text/from/stdin"
+}

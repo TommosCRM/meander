@@ -1,0 +1,13 @@
+# Dependencies and builds
+node_modules/
+dist/
+# Secrets: VAPID keys, passkeys, sessions
+secrets/
+*.env
+# The plan data and the settings of a box: never in git
+tasks.json
+approvals.json
+cores.json
+presses.jsonl
+meander.config.json
+*.log

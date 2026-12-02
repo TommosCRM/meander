@@ -1,0 +1,25 @@
+:root { color-scheme: dark; --bg: #111827; --fg: #e5e7eb; --dim: #8b95a5; --line: #1f2937; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; }
+main { padding: calc(env(safe-area-inset-top) + 12px) 14px calc(env(safe-area-inset-bottom) + 24px); max-width: 720px; margin: 0 auto; }
+h1 { font-size: 22px; margin: 24px 0 8px; }
+h2 { font-size: 15px; margin: 22px 0 6px; font-weight: 700; }
+p { margin: 4px 0; }
+.dim { color: var(--dim); } .red { color: #f87171; } .green { color: #4ade80; } .yellow { color: #facc15; } .cyan { color: #67e8f9; } .magenta { color: #e879f9; }
+.bg-green { background: #22c55e; } .bg-yellow { background: #eab308; } .bg-red { background: #ef4444; }
+.cpu { display: flex; align-items: center; gap: 10px; font-variant-numeric: tabular-nums; }
+.meter { flex: 1; height: 12px; background: var(--line); border-radius: 6px; overflow: hidden; }
+.fill { display: block; height: 100%; }
+.row { border-bottom: 1px solid var(--line); padding: 2px 0; }
+.head { all: unset; display: block; width: 100%; padding: 10px 2px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.row.open .head { font-weight: 600; }
+.bar { padding: 0 0 8px 22px; font-family: ui-monospace, Menlo, monospace; font-size: 14px; letter-spacing: 1px; }
+.body { padding: 0 0 12px 22px; }
+.acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+button.act, button.primary { font: inherit; font-size: 15px; color: var(--fg); background: #1f2937; border: 1px solid #374151; border-radius: 10px; padding: 9px 14px; min-height: 44px; }
+button.act:active, button.primary:active { background: #374151; }
+button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+button:disabled { opacity: .5; }
+.signin { text-align: center; padding-top: 18vh; }
+.signin button { margin-top: 18px; width: 100%; max-width: 320px; }
+.error { color: #f87171; min-height: 1.5em; }

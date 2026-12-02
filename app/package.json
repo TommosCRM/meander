@@ -1,0 +1,17 @@
+{
+  "name": "tommos-plan-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun src/server.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.1.0",
+    "web-push": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/web-push": "^3.6.4"
+  }
+}

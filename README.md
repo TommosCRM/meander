@@ -1,0 +1,81 @@
+# Meander
+
+Meander shows a team's plan of work to its owner, on the desktop beside an AI coding session and on the phone, and lets the
+owner steer it: approve a task, put tasks in order, pause or start one, mark a finished one as checked, or ask the lead
+session a question. It shows live what runs now: the pull requests, their tests and reviews, the deploys, and how busy the
+machine's CPU is. It was made for the sessions that build Tommos.
+
+The plan lives in a folder of plain files that Meander reads and writes:
+
+| File | Written by | What it holds |
+|---|---|---|
+| `tasks.json` | the lead session | the tasks: id, title, status (`new`, `running`, `blocked`, `done`), note, steps, the questions for the owner, pull requests |
+| the file of approvals (`approvalsFile` in the config) | the owner's presses only | `approved` (in order), `paused`, `started`, `checked` |
+| `cores.json` | the CPU guard (`daemon/the-cores.mjs`) | how busy the CPU is, and which task it paused |
+| `presses.jsonl` | the app | one line `{at, text}` for each press that speaks to the lead |
+
+None of these files is in this repository.
+
+## The parts
+
+| Folder | What it is | How it runs |
+|---|---|---|
+| `app/` | The phone app (a PWA): the same sections, rows and buttons as the pane, live by Server-Sent Events; sign-in by passkey (Face ID); Web Push. Bun only, no framework. | A long-running server behind an HTTPS proxy, for example a systemd user service |
+| `pane/` | The pane «План Tommos» beside the chat of a Claude Code session (a mod). Its constants at the top are placeholders: set them for your machine. | Loaded by Claude Code as a mod |
+| `daemon/` | `plan-live.mjs`: what runs now (GitHub checks and reviews, deploys, the builders' activity), printed as JSON. `the-cores.mjs`: the CPU guard; it writes `cores.json` and pauses the heavy processes of the lowest task (a frozen cgroup) when the CPU is too busy. | `plan-live.mjs` is run by the app every 10 s and by the pane; `the-cores.mjs` runs on its own: `node daemon/the-cores.mjs` |
+| `check/` | `the-plan-matches-the-record.js`: prints every place where the plan disagrees with GitHub. `plan-on-merge.js <pr>`: updates the plan when a pull request is merged and deployed. | Run by the lead session: `node check/the-plan-matches-the-record.js` |
+
+## The settings
+
+Every part reads one file: `~/.config/meander/config.json`, or the path in `MEANDER_CONFIG`. Copy
+`meander.config.example.json` there and fill it in: the plan's folder, the name of the file of approvals, the owner's name
+and the lead session's name (both said in the messages to the lead), the GitHub repository, its local clone, the folder of
+the builders' outputs, the alarm file, the time zone, the app's public address and passkey domain, and the command that
+sends the owner a text (it reads the text on stdin; for example a Telegram bot's sender).
+
+## The app
+
+Needs [Bun](https://bun.com) 1.3 or later, `node` (for `plan-live.mjs`), and the GitHub CLI `gh`, signed in.
+
+```bash
+cd app
+bun install
+bun test          # the writes of the file of approvals, the push rule, the session gate
+bun src/main.ts   # serves on 127.0.0.1:9350; put an HTTPS proxy in front of it at the config's origin
+```
+
+`PORT`, `PLAN_DIR`, `ORIGIN`, `RP_ID` and `STATE_DIR` override the config for one run (a local look on
+`http://localhost`, for example).
+
+What it does:
+- reads `tasks.json` and the file of approvals every 2 s, `cores.json` every 2 s, and runs `plan-live.mjs` every 10 s:
+  one runner on the server, never one per phone;
+- a press writes the file of approvals as the pane does: the four lists change, every other field stays, with the moment
+  of the write;
+- a press that speaks to the lead appends one line to `presses.jsonl`, in the pane's own words: «Задать вопрос», «Всё равно
+  непонятно», and the order message that follows a press (15 s after the last press, 3 s after «Пауза» or «Запуск»). The
+  pane reads that file and passes each line to the lead;
+- pushes the phone only when a task becomes «Готово, проверяй», when a task's tests go red, when its pull request has a
+  conflict with main, or when a task in turn does nothing for 4 hours; at most one push in 10 minutes (what comes inside
+  the bound goes in the next push).
+
+Sign-in is a passkey (Face ID on an iPhone). The first passkey, or one for a new phone, is made only through a one-time
+link (15 minutes, one use) that this command sends to the owner by the courier of the config:
+
+```bash
+cd app && bun bin/first-sign-in.ts
+```
+
+The session cookie is HttpOnly, Secure and SameSite=Strict, for 30 days. Every route but the sign-in page and the files it
+loads (its script and style, the manifest, the service worker, the icons) needs the session. A write from another origin
+is refused.
+
+The app's secrets stay in `app/secrets/` (mode 0600, never in git): the VAPID keys of Web Push, made at the first start,
+and `state.json` with the passkeys and the hashes of the sessions and the links.
+
+To install it on an iPhone: open the address in Safari, Share, «Add to Home Screen», then open it from the home screen and
+press «Включить уведомления» to get the pushes.
+
+## License
+
+No license is granted yet. All rights reserved.

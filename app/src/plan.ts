@@ -1,0 +1,109 @@
+/**
+ * The plan as the pane «План Tommos» reads it, and the writes of its presses, ported word for word from the pane
+ * (pane/hooks/register.tsx). Pure: the server reads the files and hands their text here.
+ */
+
+export type Status = "new" | "running" | "blocked" | "done";
+export type Step = { label: string; done: boolean; runs: boolean; red: boolean };
+export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[] };
+export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[] };
+export type Act = { text: string; since: string };
+export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[] };
+export type Box = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: { task: string; title: string; since: string }[] };
+export type Live = { at: string; error: string; tasks: Record<string, LiveTask>; box?: Box };
+
+const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
+const aText = (v: unknown): string => (typeof v === "string" ? v : "");
+const aList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
+
+export function stepsOf(v: unknown): Step[] {
+  if (!Array.isArray(v)) return [];
+  return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true })).filter((s) => s.label !== "");
+}
+
+export function tasksOf(text: string): Task[] {
+  const all = JSON.parse(text) as unknown;
+  if (!Array.isArray(all)) throw new Error("tasks.json не список");
+  return all.map((t) => {
+    const r = rec(t);
+    const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Status) : "new";
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [] };
+  });
+}
+
+export function approvalsOf(text: string): Words {
+  const r = rec(JSON.parse(text));
+  return { approved: aList(r.approved), paused: aList(r.paused), started: aList(r.started), checked: aList(r.checked) };
+}
+
+const actsOf = (v: unknown): Act[] => (Array.isArray(v) ? v.map((a) => ({ text: aText(rec(a).text), since: aText(rec(a).since) })) : []);
+export function boxOf(v: unknown): Box | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const b = rec(v);
+  return { at: aText(b.at), busy1: Number(b.busy1) || 0, busy3: Number(b.busy3) || 0, load: Number(b.load) || 0, cores: Number(b.cores) || 0, verdict: aText(b.verdict),
+    stopped: Array.isArray(b.stopped) ? b.stopped.map((s) => ({ task: aText(rec(s).task), title: aText(rec(s).title), since: aText(rec(s).since) })) : [] };
+}
+export function liveOf(text: string): Live {
+  const r = rec(JSON.parse(text));
+  const tasks: Record<string, LiveTask> = {};
+  for (const [id, t] of Object.entries(rec(r.tasks))) tasks[id] = { working: rec(t).working === true, now: actsOf(rec(t).now), waits: actsOf(rec(t).waits), steps: stepsOf(rec(t).steps) };
+  const box = boxOf(r.box);
+  return { at: aText(r.at), error: r.ok === false ? "GitHub не ответил" : "", tasks, ...(box ? { box } : {}) };
+}
+
+/** The sections of the pane, by its own rules. */
+export function sectionsOf(tasks: Task[], w: Words) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const ok = w.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done");
+  const waits = tasks.filter((t) => t.status !== "done" && !w.approved.includes(t.id));
+  const ready = tasks.filter((t) => t.status === "done" && !w.checked.includes(t.id));
+  const done = tasks.filter((t) => t.status === "done" && w.checked.includes(t.id));
+  const turn = ok.filter((id) => !w.paused.includes(id) && (byId.get(id)!.status === "running" || w.started.includes(id)));
+  return { ok, waits: waits.map((t) => t.id), ready: ready.map((t) => t.id), done: done.map((t) => t.id), turn };
+}
+
+// ---- The presses: each one the pane's own change of the four lists, and how soon its order message follows. ----
+export type Press = { kind: "approve" | "drop" | "works" | "pause" | "start" | "up" | "down"; id: string };
+const without = (list: string[], id: string) => list.filter((x) => x !== id);
+
+export function pressed(w: Words, p: Press, tasks: Task[]): Words {
+  const { id } = p;
+  switch (p.kind) {
+    case "approve": return { ...w, approved: w.approved.includes(id) ? w.approved : [...w.approved, id] };
+    case "drop": return { ...w, approved: without(w.approved, id), paused: without(w.paused, id), started: without(w.started, id) };
+    case "works": return { ...w, checked: [...without(w.checked, id), id] };
+    case "pause": return { ...w, paused: [...without(w.paused, id), id], started: without(w.started, id) };
+    case "start": return { ...w, paused: without(w.paused, id), started: [...without(w.started, id), id] };
+    case "up":
+    case "down": {
+      // The neighbour is the next one a person sees: a finished task between them keeps its place.
+      const ok = sectionsOf(tasks, w).ok;
+      const other = ok[ok.indexOf(id) + (p.kind === "up" ? -1 : 1)];
+      return ok.includes(id) && other ? { ...w, approved: w.approved.map((x) => (x === id ? other : x === other ? id : x)) } : w;
+    }
+  }
+}
+export const soonAfter = (p: Press): number => (p.kind === "pause" || p.kind === "start" ? 3000 : 15000);
+
+/** The owner's file of approvals after a press: the four lists changed, every other field kept, and the moment of the write. */
+export function theFileAfter(text: string | null, p: Press, tasks: Task[], at: string): { text: string; words: Words } {
+  const whole = text ? rec(JSON.parse(text)) : {};
+  const words = pressed(text ? approvalsOf(text) : { approved: [], paused: [], started: [], checked: [] }, p, tasks);
+  return { text: JSON.stringify({ ...whole, ...words, at }, null, 2), words };
+}
+
+// ---- The words a press sends to the lead, the pane's own. `who`: the owner's name and the lead session's, from the config. ----
+export type Who = { owner: string; lead: string };
+export const theRelay = (who: Who) => "Если эта сессия не лид Tommos (" + who.lead + '): перешли сообщение ниже лиду через SendMessage (to: "' + who.lead + '") дословно и больше ничего не делай. Если ты лид, выполни его. ';
+
+export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const left = after.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done");
+  const runs = new Set(left.filter((id) => !after.paused.includes(id) && (byId.get(id)!.status === "running" || after.started.includes(id))));
+  const proved = after.checked.filter((id) => byId.has(id)).map((id) => byId.get(id)!.title);
+  const said = left.map((id, i) => i + 1 + ". " + byId.get(id)!.title + (after.paused.includes(id) ? " [ПАУЗА]" : runs.has(id) ? " [РАБОТАЕТ]" : " [ждёт очереди]")).join("; ");
+  return theRelay(who) + "Окно плана: " + who.owner + " нажал в окне. Утверждено, по порядку: " + (said || "ничего") + "." + (proved.length ? " Проверено, работает: " + proved.join("; ") + "." : "");
+}
+export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";
+export const theQuestionMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + t.asks.join("; ") + ".";

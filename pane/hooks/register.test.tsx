@@ -1,0 +1,82 @@
+import { expect, test } from 'claude-code/testing'
+
+const PANE = {
+  plugin: 'the-plan', component: 'Pane', requestId: 'the-plan',
+  props: { title: 'План Tommos', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
+} as const
+const steps = [{ label: 'один', done: true }, { label: 'два', done: false }, { label: 'три', done: false }]
+const TASKS = JSON.stringify([
+  { id: 'a', title: 'Первая', status: 'running', note: 'заметка а', source: '', explain: 'Просто.\nИ ясно.', steps, prs: [7, 8] },
+  { id: 'b', title: 'Вторая', status: 'new', note: '', source: '' },
+  { id: 'd', title: 'Четвёртая', status: 'new', note: '', source: '', asks: ['Какой порог'] },
+  { id: 'c', title: 'Третья', status: 'done', note: '', source: '', check: 'Откройте страницу.' },
+])
+const LIVE = { at: '1970-01-01T00:00:00.000Z', ok: true, tasks: { a: { working: true, now: [{ text: 'тесты #7', since: '1970-01-01T00:00:00.000Z' }], waits: [], steps: [steps[0], { label: 'два', done: false, runs: true }, steps[2]] } } }
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test('approve, order, pause, start and drop on ' + surface, async ($, on) => {
+    const files = new Map<string, string>([['tasks', TASKS]])
+    const key = (p: string) => (p.endsWith('tasks.json') ? 'tasks' : 'approvals')
+    const approvals = () => JSON.parse(files.get('approvals')!) as { approved: string[]; paused: string[]; started: string[]; checked: string[] }
+    on('fs.read', (_, e) => ({ value: files.get(key(e.path))! }))
+    on('fs.exists', (_, e) => ({ value: files.has(key(e.path)) }))
+    on('fs.write', (_, e) => { files.set(key(e.path), e.text); return { value: undefined } })
+    const prompts: string[] = []
+    on('prompt.submit', (_, e) => { prompts.push(e.text); return { text: e.text } as never })
+    on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LIVE), stderr: '' } }))
+    on('clock.every', () => ({ value: undefined }))
+    on('clock.after', () => new Promise(() => {}))
+    on('clock.now', () => ({ value: 0 }))
+    on('command.register', () => ({ value: { command: 'tommos-plan' } }))
+    on('ui.open', () => ({ value: { isPlaced: true } }))
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    await $.session.start({ cwd: '/', surface, isInteractive: true })
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /Ждёт вашего утверждения \(3\)/ })).toBeTruthy()
+    // Pause and start stand only under an approved task.
+    await ui.press({ key: 'open-a' })
+    expect(await ui.find({ type: 'Button', key: 'pause-a' })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'start-a' })).toBeFalsy()
+    await ui.press({ key: 'yes-a' })
+    for (const id of ['b', 'd']) { await ui.press({ key: 'open-' + id }); await ui.press({ key: 'yes-' + id }) }
+    expect(approvals().approved).toEqual(['a', 'b', 'd'])
+    // A task that works says what runs; its running step stands in the bar.
+    expect(await ui.find({ type: 'Text', text: /#7 #8/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /тесты #7|работает/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /1\/3/ })).toBeTruthy()
+    // A task that waits for a decision is red and asks it by a press.
+    expect(await ui.find({ type: 'Text', text: /^Четвёртая$/, props: { color: 'red' } } as never)).toBeTruthy()
+    const before = prompts.length
+    await ui.press({ key: 'decide-d' })
+    expect(prompts.slice(before).join()).toMatch(/Задать вопрос.*Какой порог/)
+    expect(await ui.find({ type: 'Button', key: 'decide-b' })).toBeFalsy()
+    // The third waits for its turn and can be started; the second can be paused.
+    expect(await ui.find({ type: 'Button', key: 'open-d' })).toBeTruthy()
+    await ui.press({ key: 'start-d' })
+    expect(approvals().started).toEqual(['d'])
+    await ui.press({ key: 'pause-d' })
+    expect(approvals()).toMatchObject({ paused: ['d'], started: [] })
+    expect(await ui.find({ type: 'Text', text: /⏸/ })).toBeTruthy()
+    await ui.press({ key: 'start-d' })
+    expect(approvals()).toMatchObject({ paused: [], started: ['d'] })
+    await ui.press({ key: 'open-a' })
+    await ui.press({ key: 'tell-a' })
+    expect(await ui.find({ type: 'Text', text: /И ясно/ })).toBeTruthy()
+    await ui.press({ key: 'open-b' })
+    await ui.press({ key: 'up-b' })
+    expect(approvals().approved).toEqual(['b', 'a', 'd'])
+    await ui.press({ key: 'no-b' })
+    expect(approvals().approved).toEqual(['a', 'd'])
+    // A finished task waits for the person's check.
+    expect(await ui.find({ type: 'Text', text: /Готово, проверяй \(1\)/ })).toBeTruthy()
+    await ui.press({ key: 'open-c' })
+    expect(await ui.find({ type: 'Button', key: 'tell-c' })).toBeFalsy()
+    await ui.press({ key: 'how-c' })
+    expect(await ui.find({ type: 'Text', text: /Откройте страницу/ })).toBeTruthy()
+    await ui.press({ key: 'works-c' })
+    expect(approvals().checked).toEqual(['c'])
+    expect(await ui.find({ type: 'Text', text: /Завершено \(1\)/ })).toBeTruthy()
+    expect(files.get('tasks')).toBe(TASKS)
+    await ui.unmount()
+  })
+}
