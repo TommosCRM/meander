@@ -9,7 +9,7 @@
   "taskOutputs": "/path/to/the/builders/outputs/",
   "alarmFile": "/path/to/plan-alarm.txt",
   "timeZone": "Europe/London",
-  "origin": "https://plan.example.com",
-  "rpId": "plan.example.com",
+  "origin": "https://meander.example.com",
+  "rpId": "meander.example.com",
   "courier": "/path/to/a/command/that/sends/text/from/stdin"
 }

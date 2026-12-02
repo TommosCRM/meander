@@ -20,7 +20,7 @@ None of these files is in this repository.
 
 | Folder | What it is | How it runs |
 |---|---|---|
-| `app/` | The phone app (a PWA): the same sections, rows and buttons as the pane, live by Server-Sent Events; sign-in by passkey (Face ID); Web Push. Bun only, no framework. | A long-running server behind an HTTPS proxy, for example a systemd user service |
+| `app/` | The phone app (a PWA): the same sections, rows and buttons as the pane, live by Server-Sent Events; sign-in by passkey (Face ID); Web Push. Bun only, no framework. | A long-running server behind an HTTPS proxy, for example a systemd user service. Tommos runs it at https://meander.tommos.ai |
 | `pane/` | The pane «План Tommos» beside the chat of a Claude Code session (a mod). Its constants at the top are placeholders: set them for your machine. | Loaded by Claude Code as a mod |
 | `daemon/` | `plan-live.mjs`: what runs now (GitHub checks and reviews, deploys, the builders' activity), printed as JSON. `the-cores.mjs`: the CPU guard; it writes `cores.json` and pauses the heavy processes of the lowest task (a frozen cgroup) when the CPU is too busy. | `plan-live.mjs` is run by the app every 10 s and by the pane; `the-cores.mjs` runs on its own: `node daemon/the-cores.mjs` |
 | `check/` | `the-plan-matches-the-record.js`: prints every place where the plan disagrees with GitHub. `plan-on-merge.js <pr>`: updates the plan when a pull request is merged and deployed. | Run by the lead session: `node check/the-plan-matches-the-record.js` |
@@ -66,7 +66,7 @@ link (15 minutes, one use) that this command sends to the owner by the courier o
 cd app && bun bin/first-sign-in.ts
 ```
 
-The session cookie is HttpOnly, Secure and SameSite=Strict, for 30 days. Every route but the sign-in page and the files it
+A passkey belongs to one domain: when the app moves to a new address, set `origin` and `rpId` to it and make a new passkey by the command above. The session cookie is HttpOnly, Secure and SameSite=Strict, for 30 days. Every route but the sign-in page and the files it
 loads (its script and style, the manifest, the service worker, the icons) needs the session. A write from another origin
 is refused.
 
