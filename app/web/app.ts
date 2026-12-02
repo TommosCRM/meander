@@ -14,7 +14,7 @@ function draw() {
   const byId = new Map(v.tasks.map((t) => [t.id, t]));
   const s = sectionsOf(v.tasks, w);
   const number = new Map(s.ok.map((id, i) => [id, i + 1]));
-  const turn = new Set(s.turn);
+  const turn = new Set(s.turn), declined = new Set(s.declined);
   const stale = l.at !== "" && Date.now() - Date.parse(l.at) > STALE_MS;
   const stateOf = (t: Task) => {
     if (w.paused.includes(t.id)) return { mark: "⏸", ink: "yellow" };
@@ -47,6 +47,7 @@ function draw() {
         if (told !== t.id) b.push(button("Как проверить", "tell", t.id));
         b.push(button("Проверил = работает", "works", t.id, "primary"));
       }
+      if (declined.has(t.id)) b.push(button("Вернуть", "restore", t.id));
       if (t.status !== "done") {
         if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
         if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
@@ -57,6 +58,7 @@ function draw() {
         if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
         if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
         if (mine) b.push(button("Снять", "drop", t.id));
+        if (mine) b.push(button("Отказ", "decline", t.id));
       }
       if (b.length) h += `<div class="acts">${b.join("")}</div>`;
       h += "</div>";
@@ -78,6 +80,7 @@ function draw() {
   h += section("Ждёт вашего утверждения", s.waits);
   h += section("Готово, проверяй", s.ready);
   h += section("Завершено", s.done);
+  if (s.declined.length) h += section("Отказано", s.declined);
   if ("PushManager" in window && "serviceWorker" in navigator && Notification.permission !== "granted") h += '<p><button class="act" data-act="push" data-id="">Включить уведомления</button></p>';
   root.innerHTML = h;
 }

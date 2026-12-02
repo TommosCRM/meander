@@ -6,7 +6,7 @@
 export type Status = "new" | "running" | "blocked" | "done";
 export type Step = { label: string; done: boolean; runs: boolean; red: boolean };
 export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[] };
-export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[] };
+export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[] };
 export type Box = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: { task: string; title: string; since: string }[] };
@@ -34,7 +34,7 @@ export function tasksOf(text: string): Task[] {
 
 export function approvalsOf(text: string): Words {
   const r = rec(JSON.parse(text));
-  return { approved: aList(r.approved), paused: aList(r.paused), started: aList(r.started), checked: aList(r.checked) };
+  return { approved: aList(r.approved), paused: aList(r.paused), started: aList(r.started), checked: aList(r.checked), declined: aList(r.declined) };
 }
 
 const actsOf = (v: unknown): Act[] => (Array.isArray(v) ? v.map((a) => ({ text: aText(rec(a).text), since: aText(rec(a).since) })) : []);
@@ -55,23 +55,28 @@ export function liveOf(text: string): Live {
 /** The sections of the pane, by its own rules. */
 export function sectionsOf(tasks: Task[], w: Words) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
-  const ok = w.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done");
-  const waits = tasks.filter((t) => t.status !== "done" && !w.approved.includes(t.id));
-  const ready = tasks.filter((t) => t.status === "done" && !w.checked.includes(t.id));
-  const done = tasks.filter((t) => t.status === "done" && w.checked.includes(t.id));
+  // A refused task («Отказ») leaves every list but its own.
+  const no = new Set(w.declined);
+  const ok = w.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done" && !no.has(id));
+  const waits = tasks.filter((t) => t.status !== "done" && !w.approved.includes(t.id) && !no.has(t.id));
+  const ready = tasks.filter((t) => t.status === "done" && !w.checked.includes(t.id) && !no.has(t.id));
+  const done = tasks.filter((t) => t.status === "done" && w.checked.includes(t.id) && !no.has(t.id));
+  const declined = tasks.filter((t) => no.has(t.id));
   const turn = ok.filter((id) => !w.paused.includes(id) && (byId.get(id)!.status === "running" || w.started.includes(id)));
-  return { ok, waits: waits.map((t) => t.id), ready: ready.map((t) => t.id), done: done.map((t) => t.id), turn };
+  return { ok, waits: waits.map((t) => t.id), ready: ready.map((t) => t.id), done: done.map((t) => t.id), turn, declined: declined.map((t) => t.id) };
 }
 
 // ---- The presses: each one the pane's own change of the four lists, and how soon its order message follows. ----
-export type Press = { kind: "approve" | "drop" | "works" | "pause" | "start" | "up" | "down"; id: string };
+export type Press = { kind: "approve" | "drop" | "works" | "pause" | "start" | "up" | "down" | "decline" | "restore"; id: string };
 const without = (list: string[], id: string) => list.filter((x) => x !== id);
 
 export function pressed(w: Words, p: Press, tasks: Task[]): Words {
   const { id } = p;
   switch (p.kind) {
-    case "approve": return { ...w, approved: w.approved.includes(id) ? w.approved : [...w.approved, id] };
+    case "approve": return { ...w, approved: w.approved.includes(id) ? w.approved : [...w.approved, id], declined: without(w.declined, id) };
     case "drop": return { ...w, approved: without(w.approved, id), paused: without(w.paused, id), started: without(w.started, id) };
+    case "decline": return { approved: without(w.approved, id), paused: without(w.paused, id), started: without(w.started, id), checked: w.checked, declined: [...without(w.declined, id), id] };
+    case "restore": return { ...w, declined: without(w.declined, id) };
     case "works": return { ...w, checked: [...without(w.checked, id), id] };
     case "pause": return { ...w, paused: [...without(w.paused, id), id], started: without(w.started, id) };
     case "start": return { ...w, paused: without(w.paused, id), started: [...without(w.started, id), id] };
@@ -89,7 +94,7 @@ export const soonAfter = (p: Press): number => (p.kind === "pause" || p.kind ===
 /** The owner's file of approvals after a press: the four lists changed, every other field kept, and the moment of the write. */
 export function theFileAfter(text: string | null, p: Press, tasks: Task[], at: string): { text: string; words: Words } {
   const whole = text ? rec(JSON.parse(text)) : {};
-  const words = pressed(text ? approvalsOf(text) : { approved: [], paused: [], started: [], checked: [] }, p, tasks);
+  const words = pressed(text ? approvalsOf(text) : { approved: [], paused: [], started: [], checked: [], declined: [] }, p, tasks);
   return { text: JSON.stringify({ ...whole, ...words, at }, null, 2), words };
 }
 
@@ -105,5 +110,6 @@ export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
   const said = left.map((id, i) => i + 1 + ". " + byId.get(id)!.title + (after.paused.includes(id) ? " [ПАУЗА]" : runs.has(id) ? " [РАБОТАЕТ]" : " [ждёт очереди]")).join("; ");
   return theRelay(who) + "Окно плана: " + who.owner + " нажал в окне. Утверждено, по порядку: " + (said || "ничего") + "." + (proved.length ? " Проверено, работает: " + proved.join("; ") + "." : "");
 }
+export const theDeclineMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Отказ» у задачи «" + t.title + "» (" + t.id + "). Это решение: задачу не делать. Останови её сборщиков, закрой её открытые PR с причиной, запиши отказ в inbox и в заметку задачи.";
 export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";
 export const theQuestionMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + t.asks.join("; ") + ".";

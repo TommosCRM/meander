@@ -55,6 +55,18 @@ describe("the session gate", () => {
     expect((await post("/api/press", { kind: "approve", id: "nope" }, aSession())).status).toBe(400);
     expect((await post("/api/press", { kind: "delete", id: "a" }, aSession())).status).toBe(400);
   });
+  it("«Отказ» writes declined, sends the pane's words at once, and «Вернуть» takes it back", async () => {
+    const r = await post("/api/press", { kind: "decline", id: "a" }, aSession());
+    expect(r.status).toBe(200);
+    const y = JSON.parse(readFileSync(join(plan, "approvals.json"), "utf8"));
+    expect(y).toMatchObject({ approved: [], declined: ["a"], other: 1 });
+    const lines = readFileSync(join(plan, "presses.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines).toHaveLength(1);
+    expect(lines[0].text).toContain("Окно плана: Alex нажал «Отказ» у задачи «A» (a). Это решение: задачу не делать.");
+    expect((await post("/api/press", { kind: "restore", id: "a" }, aSession())).status).toBe(200);
+    expect(JSON.parse(readFileSync(join(plan, "approvals.json"), "utf8")).declined).toEqual([]);
+    expect(readFileSync(join(plan, "presses.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+  });
   it("«Задать вопрос» appends one line with the pane's words", async () => {
     expect((await post("/api/say", { kind: "ask", id: "q" }, aSession())).status).toBe(200);
     const lines = readFileSync(join(plan, "presses.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));

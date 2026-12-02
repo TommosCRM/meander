@@ -5,7 +5,7 @@ import type { Task } from "../src/plan";
 const t = (id: string, status: Task["status"]): Task => ({ id, title: id.toUpperCase(), status, note: "", source: "", explain: "", check: "", asks: [], steps: [], prs: [] });
 const look = (over: Partial<ALook> = {}): ALook => ({
   tasks: [t("a", "running"), t("b", "new"), t("c", "new")],
-  words: { approved: ["a", "b"], paused: [], started: [], checked: [] },
+  words: { approved: ["a", "b"], paused: [], started: [], checked: [], declined: [] },
   live: { at: "", error: "", tasks: { a: { working: true, now: [], waits: [], steps: [] } } },
   conflicts: new Set(),
   ...over,
@@ -30,7 +30,7 @@ describe("what pushes", () => {
   it("red tests and a conflict push; a change that is no stand does not (approve, pause, a new step)", () => {
     const r = new ThePushRule();
     r.observe(look(), 0);
-    expect(r.observe(look({ words: { approved: ["a", "b", "c"], paused: ["b"], started: [], checked: [] } }), 1000)).toBeNull();
+    expect(r.observe(look({ words: { approved: ["a", "b", "c"], paused: ["b"], started: [], checked: [], declined: [] } }), 1000)).toBeNull();
     const red = look({ live: { at: "", error: "", tasks: { a: { working: true, now: [], waits: [{ text: "#3101: тесты красные", since: "" }], steps: [] } } } });
     expect(r.observe(red, 2000)?.lines).toEqual(["Тесты красные: A"]);
     expect(r.observe({ ...red, conflicts: new Set(["b"]) }, 2000 + THE_BOUND_MS)?.lines).toEqual(["Конфликт с main: B"]);
@@ -47,7 +47,7 @@ describe("what pushes", () => {
     expect(r.observe(still, 3 * STILL_FOR_MS + 2)?.lines).toEqual(["Стоит 4 ч: A"]);
     // A task not in turn (approved, not started, status new) is never «still».
     const r2 = new ThePushRule();
-    const b = look({ words: { approved: ["b"], paused: [], started: [], checked: [] }, live: { at: "", error: "", tasks: {} } });
+    const b = look({ words: { approved: ["b"], paused: [], started: [], checked: [], declined: [] }, live: { at: "", error: "", tasks: {} } });
     r2.observe(b, 0);
     expect(r2.observe(b, STILL_FOR_MS * 2)).toBeNull();
   });

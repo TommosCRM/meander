@@ -11,7 +11,7 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
-import { type Who, boxOf, liveOf, theFileAfter, theOrderMessage, theQuestionMessage, theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words } from "./plan";
+import { type Who, boxOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage, theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words } from "./plan";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
 
@@ -35,7 +35,7 @@ export type Config = {
 
 const COOKIE = "plan_session";
 const CHALLENGE = "plan_challenge";
-const PRESSES = ["approve", "drop", "works", "pause", "start", "up", "down"] as const;
+const PRESSES = ["approve", "drop", "works", "pause", "start", "up", "down", "decline", "restore"] as const;
 
 export function cookieOf(req: Request, name: string): string | null {
   for (const part of (req.headers.get("cookie") ?? "").split(";")) {
@@ -51,7 +51,7 @@ export function theApp(cfg: Config) {
   const now = cfg.now ?? Date.now;
   const store = new Store(cfg.stateDir);
   const TASKS = join(cfg.planDir, "tasks.json"), APPROVALS = join(cfg.planDir, cfg.approvalsFile), CORES = join(cfg.planDir, "cores.json"), PRESSES_FILE = join(cfg.planDir, "presses.jsonl");
-  const view: { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] } = { tasks: [], words: { approved: [], paused: [], started: [], checked: [] }, live: { at: "", error: "", tasks: {} }, error: "", conflicts: [] };
+  const view: { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] } = { tasks: [], words: { approved: [], paused: [], started: [], checked: [], declined: [] }, live: { at: "", error: "", tasks: {} }, error: "", conflicts: [] };
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const rule = new ThePushRule();
   const challenges = new Map<string, { challenge: string; until: number; join?: string }>();
@@ -107,6 +107,8 @@ export function theApp(cfg: Config) {
     renameSync(tmp, APPROVALS);
     view.words = words;
     seen = "";
+    // «Отказ» speaks to the lead at once, as the pane does; the order message still follows it.
+    if (p.kind === "decline") append(theDeclineMessage(cfg.who, view.tasks.find((t) => t.id === p.id)!));
     // The order message follows the last press, as the pane's does: a new press puts it off.
     if (pending) clearTimeout(pending);
     pending = setTimeout(() => { pending = null; append(theOrderMessage(cfg.who, view.tasks, view.words)); }, soonAfter(p));
