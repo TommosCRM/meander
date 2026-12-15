@@ -14,6 +14,8 @@ export type Live = { at: string; error: string; tasks: Record<string, LiveTask>;
 
 const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
 const aText = (v: unknown): string => (typeof v === "string" ? v : "");
+// An ask is a string or {text, proof?, doneAt?}; one with a doneAt (closed by its proof) is not waiting and not shown.
+const openAskTexts = (v: unknown): string[] => (Array.isArray(v) ? v : []).flatMap((x) => { const o = typeof x === "object" && x !== null ? (x as Record<string, unknown>) : null; const s = typeof x === "string" ? x : o && typeof o.text === "string" ? o.text : ""; return s.trim() && !o?.doneAt ? [s] : []; });
 const aList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
 
@@ -29,7 +31,7 @@ export function tasksOf(text: string): Task[] {
   return all.filter((t) => !rec(t).offScreen).map((t) => {
     const r = rec(t);
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Status) : "new";
-    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [] };
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: openAskTexts(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [] };
   });
 }
 
