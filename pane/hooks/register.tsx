@@ -31,7 +31,7 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 // A step is done or not: the bar counts steps, never a guess of a share.
 function stepsOf(v: unknown): Step[] {
   if (!Array.isArray(v)) return []
-  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true })).filter(s => s.label !== '')
+  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true })).filter(s => s.label !== '')
 }
 
 function tasksOf(text: string): Task[] {
@@ -174,8 +174,8 @@ export const register: Register = on => {
       if (turn.has(t.id)) return { mark: '…', color: 'yellow' }
       return { mark: '·', color: undefined }
     }
-    const cellOf = (s: Step) => (s.done ? '█' : s.runs ? (beat % 2 ? '▓' : '▒') : s.red ? '█' : '░')
-    const inkOf = (s: Step) => (s.done ? 'green' : s.red ? 'red' : s.runs ? 'cyan' : undefined)
+    const cellOf = (s: Step) => (s.done ? '█' : s.runs ? (beat % 2 ? '▓' : '▒') : s.red ? '█' : s.waits ? '…' : '░')
+    const inkOf = (s: Step) => (s.done ? 'green' : s.red ? 'red' : s.runs ? 'cyan' : s.waits ? 'yellow' : undefined)
 
     const row = (t: Task) => {
       const mine = number.has(t.id)
@@ -200,7 +200,7 @@ export const register: Register = on => {
               {t.note !== '' && <Text>{t.note}</Text>}
               {t.prs.length > 0 && <Text dimColor>{'PR ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
               {t.asks.map(a => <Text color="red">{'? ' + a}</Text>)}
-              {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : '· ') + s.label}</Text>)}
+              {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : s.waits ? '… ' : '· ') + s.label}</Text>)}
               {t.source !== '' && <Text dimColor>{t.source}</Text>}
               {t.status !== 'done' && shown === t.id && t.explain.split('\n').map(line => <Text color="cyan">{line}</Text>)}
               {t.status !== 'done' && shown === t.id && t.explain === '' && <Text color="cyan">Пояснения ещё нет.</Text>}

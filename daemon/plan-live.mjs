@@ -1,12 +1,16 @@
 // What really runs now, for the pane «План Tommos». Read only: GitHub (GraphQL, the deploys), the builders' transcripts' age, the worktrees' newest file.
 import { execFile } from 'node:child_process'
-import { readFileSync, statSync, existsSync, readdirSync, readlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
+import { proveSteps, stepKey, readMigrations, readVersion, readAncestor, readMail, cached } from './steps.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const [OWNER, NAME] = C.repo.split('/')
 const DIR = C.planDir, T = C.taskOutputs
+// Config keys for the proof of steps (all optional): sqlRead (a command that takes SQL as its last argument), mailDir, versionUrl, stateDir.
+const STATE = C.stateDir ?? joinPath(homedir(), '.local/state/meander')
+const readJson = (p, d) => { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return d } }
 const run = (cmd, args) => new Promise(ok => execFile(cmd, args, { timeout: 20000, maxBuffer: 4e6 }, (e, out) => ok(e && !out ? null : out)))
 const tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8'))
 let approved = []
@@ -27,7 +31,7 @@ const of = n => {
   // GitHub keeps no order of runs by itself: the newest of a name is the one that stands.
   const last = name => runs.filter(r => r.name === name).sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null
   const isLive = !!p.mergedAt && deploys.some(d => d.conclusion === 'success' && Date.parse(d.createdAt) >= Date.parse(p.mergedAt) - 5000)
-  return { n, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, check: last('check'), review: last('review') }
+  return { n, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, check: last('check'), review: last('review') }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
@@ -43,6 +47,25 @@ const ages = async t => {
     if (f && f.trim()) out.push({ who: 'фронт', s: 0 })
   }
   return out
+}
+// The record for the steps: one read of each kind for the whole plan, kept 60 s; a step the record proved before stays done.
+const provenFile = joinPath(STATE, 'proven.json'), cacheFile = joinPath(STATE, 'cache.json')
+const sticky = new Set(readJson(provenFile, []))
+let provenChanged = false
+const cache = readJson(cacheFile, {})
+const nowMs = Date.now()
+const allSteps = live.flatMap(t => ((t.steps ?? []).length ? t.steps : []).map(s => ({ t, s })))
+const open = allSteps.filter(x => !sticky.has(stepKey(x.s)))
+const versions = [...new Set(open.map(x => x.s.migration).filter(Boolean))].sort()
+const needLive = open.some(x => x.s.pr && x.s.is === 'live') || live.some(t => !(t.steps ?? []).length && (t.prs ?? []).length)
+const ctx = { migrations: versions.length ? await cached(cache, 'm:' + versions.join(','), nowMs, async () => { const r = await readMigrations(run, C.sqlRead, versions); return r && [...r] }).then(v => v && new Set(v)) : new Set(), ancestors: new Map(), mail: null }
+if (open.some(x => x.s.mail)) ctx.mail = readMail({ exists: existsSync, list: readdirSync, mtime: p => statSync(p).mtimeMs, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadSession)
+if (needLive) {
+  const deployed = await cached(cache, 'version', nowMs, () => readVersion(fetch, C.versionUrl ?? 'https://app.tommos.ai/api/version'))
+  if (deployed) for (const p of prs.map(of)) {
+    if (!p?.merged || !p.mergeOid) continue
+    ctx.ancestors.set(p.mergeOid, await cached(cache, 'a:' + p.mergeOid + '>' + deployed, nowMs, () => readAncestor(run, C.repo, p.mergeOid, deployed)))
+  }
 }
 const answer = { at: new Date().toISOString(), ok: !!gq || !prs.length, tasks: {} }
 for (const t of live) {
@@ -63,17 +86,10 @@ for (const t of live) {
   }
   const by = new Map(ps.map(p => [p.n, p]))
   const own = (t.steps ?? []).length ? t.steps : [...(t.prs ?? []).map(n => ({ label: '#' + n + ' на бою', pr: n, is: 'live' })), ...(t.left ?? []).map(l => ({ label: l, by: 'builder' }))]
-  const steps = own.map(s => {
-    const p = s.pr ? by.get(s.pr) : null
-    // A step of hands: the builder's (one at a time, the first undone one) or the designer's.
-    if (!p) return { label: s.label, done: !!s.done, runs: !s.done && s.by === 'front' && at.has('фронт'), by: s.by, red: false }
-    const done = p.live || (s.is === 'merged' && p.merged) || (p.merged && s.is !== 'live') || (s.is === 'check' && p.check?.conclusion === 'SUCCESS') || (s.is === 'review' && p.review?.conclusion === 'SUCCESS') || (s.is === 'open' && true)
-    const runs = !done && !p.draft && ((s.is === 'check' && p.check?.status === 'IN_PROGRESS') || (s.is === 'review' && p.review?.status === 'IN_PROGRESS') || (s.is === 'live' && (p.merged || p.check?.status === 'IN_PROGRESS' || p.review?.status === 'IN_PROGRESS')))
-    const failed = !done && !p.draft && (((s.is === 'check' || s.is === 'live') && p.check?.conclusion === 'FAILURE') || ((s.is === 'review' || s.is === 'live') && p.review?.conclusion === 'FAILURE'))
-    return { label: s.label + (failed ? (at.has('сборщик') ? ': красные, чинится' : ': красные') : ''), done, runs: runs || (failed && at.has('сборщик')), red: failed, by: null }
-  })
-  if (at.has('сборщик') && !steps.some(s => s.red)) { const own = steps.find(s => s.by === 'builder' && !s.done); if (own) own.runs = true }
+  const { steps, proved } = proveSteps({ own, by, ctx, sticky, at, status: t.status })
+  for (const k of proved) { sticky.add(k); provenChanged = true }
   answer.tasks[t.id] = { working: now.length > 0, now, waits, steps }
 }
+try { mkdirSync(STATE, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(Object.fromEntries(Object.entries(cache).filter(([, v]) => nowMs - v.at < 600000)))); if (provenChanged) writeFileSync(provenFile, JSON.stringify([...sticky])) } catch {}
 try { answer.box = JSON.parse(readFileSync(DIR + '/cores.json', 'utf8')) } catch {}
 console.log(JSON.stringify(answer))

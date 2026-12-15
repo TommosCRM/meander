@@ -11,5 +11,9 @@
   "timeZone": "Europe/London",
   "origin": "https://meander.example.com",
   "rpId": "meander.example.com",
-  "courier": "/path/to/a/command/that/sends/text/from/stdin"
+  "courier": "/path/to/a/command/that/sends/text/from/stdin",
+  "sqlRead": "bash /path/to/a/script/that/runs/its/last/argument/as/read-only/sql",
+  "mailDir": "/path/to/mail (a folder per recipient with new/ and done/)",
+  "versionUrl": "https://your-app.example.com/api/version",
+  "stateDir": "~ is not expanded: a full path; default ~/.local/state/meander (proven.json, cache.json)"
 }
