@@ -50,17 +50,19 @@ test("mail and by:'yuri'", () => {
 });
 
 test("running task: the first step not done runs; a step waiting for Yuri waits, not runs", () => {
-  const own = [{ label: "1", done: true }, { label: "2", migration: "20261215090000" }, { label: "3", migration: "20261215100000" }];
+  const own = [{ label: "1", by: "yuri", done: true }, { label: "2", migration: "20261215090000" }, { label: "3", migration: "20261215100000" }];
   const r = go(own, { status: "running" }).steps;
   expect(r.map((s: any) => s.runs)).toEqual([false, true, false]);
   expect(go(own, { status: "new" }).steps.some((s: any) => s.runs)).toBe(false);
-  const w = go([{ label: "1", done: true }, { label: "2", by: "yuri" }, { label: "3", migration: "20261215100000" }], { status: "running" }).steps;
+  const w = go([{ label: "1", by: "yuri", done: true }, { label: "2", by: "yuri" }, { label: "3", migration: "20261215100000" }], { status: "running" }).steps;
   expect(w.map((s: any) => [s.runs, s.waits])).toEqual([[false, false], [false, true], [false, false]]);
 });
 
 test("no condition and no done: unproven", () => {
   const s = go([{ label: "a" }, { label: "b", done: true }, { label: "c", by: "builder" }]).steps;
-  expect(s.map((x: any) => x.unproven)).toEqual([true, false, true]);
+  // a hand «done» with no condition is a claim, not proof: it stays unproven (hand)
+  expect(s.map((x: any) => x.unproven)).toEqual([true, true, true]);
+  expect(s.map((x: any) => x.done)).toEqual([false, false, false]);
 });
 
 test("sticky: a proven step stays done when a later read fails, and newly proven keys are handed back", () => {

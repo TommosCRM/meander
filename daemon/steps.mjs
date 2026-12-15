@@ -42,9 +42,11 @@ export function proveSteps({ own, by, ctx, sticky, at, status }) {
     const proof = proofOf(s, ctx, p)
     const byRecord = proof === true && s.by !== 'yuri'
     if (byRecord && !sticky.has(key)) proved.push(key)
-    const done = s.done === true || proof === true || sticky.has(key)
+    // Done is what the record proves (or Yuri's own step, done by hand). A hand «done» of anyone else is a claim: it counts for nothing, and the step says so (hand).
+    const done = proof === true || sticky.has(key) || (s.done === true && s.by === 'yuri')
+    const hand = !done && s.done === true
     const unread = !done && proof === null && hasCondition(s)
-    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && s.done !== true, unread, by: s.pr ? null : (s.by ?? null) }
+    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null) }
     if (!p || done) return { label: s.label + (unread ? ': не прочитано' : ''), ...base, runs: !done && !s.pr && s.by === 'front' && at.has('фронт') }
     const act = !p.draft && ((s.is === 'check' && p.check?.status === 'IN_PROGRESS') || (s.is === 'review' && p.review?.status === 'IN_PROGRESS') || (s.is === 'live' && (p.merged || p.check?.status === 'IN_PROGRESS' || p.review?.status === 'IN_PROGRESS')))
     const failed = !p.draft && (((s.is === 'check' || s.is === 'live') && p.check?.conclusion === 'FAILURE') || ((s.is === 'review' || s.is === 'live') && p.review?.conclusion === 'FAILURE'))

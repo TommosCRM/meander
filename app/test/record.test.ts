@@ -49,7 +49,7 @@ test("a migration step, Yuri's step and the front's step", () => {
   expect(run([{ label: "Фронт: макет", by: "front" }], []).line).toBe("Фронт: макет");
 });
 test("the first UNPROVEN step decides, and only a running task has a line", () => {
-  expect(run([{ label: "a", done: true }, { label: "m", migration: "20261215090000" }], []).line).toBe("Ждёт: миграция 20261215090000");
+  expect(run([{ label: "a", by: "yuri", done: true }, { label: "m", migration: "20261215090000" }], []).line).toBe("Ждёт: миграция 20261215090000");
   expect(run([{ label: "m", migration: "20261215090000" }], [], null, "new").line).toBe(null);
 });
 test("a hand-written «left» is not read: the line comes from the steps", () => {
@@ -102,4 +102,108 @@ test("the push «Стоит 4 ч» is not sent for a task whose computed line ho
     const out = r.observe(mk(nag), STILL_FOR_MS + 1);
     expect(!!out?.lines.some((l) => l.startsWith("Стоит 4 ч"))).toBe(nag);
   }
+});
+
+
+// ---- The record reopens a task, and the line is computed (Yura, 15 Dec 20:52) ----
+// @ts-expect-error plain module
+import * as R from "../../daemon/record.mjs";
+const DONE = "2026-12-15T19:38:00.000Z";
+const task: any = { id: "unum", status: "done", doneAt: DONE, note: "old" };
+const ag = (id: string, start: string, mtime: string) => ({ id, start: Date.parse(start), mtime: Date.parse(mtime) });
+
+test("a builder that began after doneAt reopens the task, with the time of the first one", () => {
+  const why = R.reopenWhy(task, { agents: [ag("unum", "2026-12-15T19:58:00Z", "2026-12-15T20:40:00Z"), ag("unum", "2026-12-15T19:52:00Z", "2026-12-15T19:59:00Z"), ag("other", "2026-12-15T19:50:00Z", "2026-12-15T20:00:00Z")], prs: [] });
+  expect(why).toEqual({ by: "builder", at: Date.parse("2026-12-15T19:52:00Z") });
+  expect(R.reopenLine(why)).toBe("открыта снова: сборщик 19:52");
+});
+test("the builder that proved the last step and ended with it does not reopen it; one that goes on for minutes does", () => {
+  expect(R.reopenWhy(task, { agents: [ag("unum", "2026-12-15T19:30:00Z", "2026-12-15T19:39:00Z")], prs: [] })).toBe(null);
+  expect(R.reopenWhy(task, { agents: [ag("unum", "2026-12-15T19:30:00Z", "2026-12-15T19:45:00Z")], prs: [] })?.by).toBe("builder");
+});
+test("a PR with «Task: <id>» opened after doneAt reopens it; before doneAt, or only named loosely, does not", () => {
+  const pr = (n: number, created: string, body: string) => ({ number: n, created: Date.parse(created), body });
+  expect(R.reopenWhy(task, { agents: [], prs: [pr(3700, "2026-12-15T19:55:00Z", "x\nTask: unum\n")] })).toEqual({ by: "pr", at: Date.parse("2026-12-15T19:55:00Z"), pr: 3700 });
+  expect(R.reopenLine({ by: "pr", at: 0, pr: 3700 })).toBe("открыта снова: PR #3700");
+  expect(R.reopenWhy(task, { agents: [], prs: [pr(3627, "2026-12-15T19:05:56Z", "Task: unum")] })).toBe(null);
+  expect(R.reopenWhy(task, { agents: [], prs: [pr(3701, "2026-12-15T19:55:00Z", "mentions unum only")] })).toBe(null);
+  expect(R.reopenWhy({ id: "unum", status: "running" }, { agents: [ag("unum", "2026-12-15T19:58:00Z", "2026-12-15T20:40:00Z")], prs: [] })).toBe(null);
+});
+test("markReopened sets running, clears doneAt, puts the line first in the note and keeps the rest; a second reopening does not pile up", () => {
+  const text = JSON.stringify([{ id: "unum", status: "done", doneAt: DONE, note: "old", asks: [] }, { id: "b", status: "done", doneAt: DONE }], null, 1);
+  const out = JSON.parse(R.markReopened(text, [{ id: "unum", line: "открыта снова: сборщик 19:52" }]));
+  expect(out[0]).toEqual({ id: "unum", status: "running", note: "открыта снова: сборщик 19:52. old", asks: [] });
+  expect(out[1].status).toBe("done");
+  const again = JSON.parse(R.markReopened(JSON.stringify([{ ...out[0], status: "done", doneAt: DONE }]), [{ id: "unum", line: "открыта снова: PR #3700" }]));
+  expect(again[0].note).toBe("открыта снова: PR #3700. old");
+});
+test("a task is done again only when its PRs are merged and no builder works it", () => {
+  const open = { n: 1, state: "OPEN" }, merged = { n: 2, state: "MERGED" };
+  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [merged] })).toBe(true);
+  expect(R.mayClose({ steps: [{ done: true }], builder: 5, ps: [merged] })).toBe(false);
+  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [open] })).toBe(false);
+  expect(R.mayClose({ steps: [{ done: true }, { done: false }], builder: null, ps: [] })).toBe(false);
+});
+test("a finished builder (last line end_turn) is no builder at once; one with no end is one for 3 minutes", () => {
+  const now = Date.parse("2026-12-15T18:10:00Z");
+  const head = JSON.stringify({ timestamp: "2026-12-15T18:02:00.000Z", message: { content: "task: a\nx" } });
+  const mk = (tail: string) => ({ list: () => ["/s/a.jsonl"], mtime: () => now - 5000, head: () => head, tail: () => tail });
+  expect(R.scanBuilders(mk('{"message":{"stop_reason":"end_turn"},"type":"assistant"}\n'), now, ["a"]).size).toBe(0);
+  expect(R.scanBuilders(mk('{"message":{"stop_reason":"tool_use"},"type":"assistant"}\n'), now, ["a"]).size).toBe(1);
+});
+test("a hand «left» line is read only while younger than 2 hours; it stays in the file", () => {
+  const t: any = { id: "a", left: ["Фронт: картинка тебе"], textAt: "2026-12-15T18:00:00Z" };
+  const at = (h: number) => Date.parse("2026-12-15T18:00:00Z") + h * 3600e3;
+  expect(R.ownSteps(t, [], new Set(), at(1)).map((s: any) => s.label)).toEqual(["Фронт: картинка тебе"]);
+  expect(R.ownSteps(t, [], new Set(), at(3))).toEqual([]);
+  expect(R.ownSteps({ ...t, textAt: undefined }, [], new Set(), at(0))).toEqual([]);
+  expect(R.ownSteps({ ...t, leftAt: "2026-12-15T20:30:00Z" }, [], new Set(), at(3)).length).toBe(1);
+  expect(R.handFresh(t, at(1.9))).toBe(true);
+  expect(R.handFresh(t, at(2.1))).toBe(false);
+});
+test("with no fresh hand line the line is computed from the builder, the open PR's gates, then the asks", () => {
+  const own = [{ label: "Фронт: макет", by: "front" }];
+  const p = { n: 9, state: "OPEN", merged: false, draft: false, check: { status: "COMPLETED", conclusion: "SUCCESS" }, review: { status: "IN_PROGRESS" } };
+  const go = (o: any) => waitLine({ own, steps: [{ done: false }], by: new Map(), status: "running", fresh: false, open: [], asks: [], builder: null, ...o });
+  expect(go({}).line).toBe(null);
+  expect(go({ asks: ["Какой цвет?"] }).line).toBe("Ждёт: Юрий (Какой цвет?)");
+  expect(go({ asks: ["q"], open: [p] }).line).toBe("Ждёт: гейты по #9 (проверка: прошла, ревью: идёт)");
+  expect(go({ open: [{ ...p, review: { status: "COMPLETED", conclusion: "SUCCESS" } }] }).line).toBe("Ждёт: слияние #9");
+  expect(go({ open: [p], builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");
+  expect(go({ fresh: true }).line).toBe("Фронт: макет");
+  expect(waitLine({ own: [{ label: "x", done: true }], steps: [{ done: true }], by: new Map(), status: "running", builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");
+});
+
+// ---- Marks move only for work that moves (Yura, 15 Dec 20:57) ----
+test("a brief line «task: a, b» links the builder to both tasks; the first stays what agentTaskOf says", () => {
+  const first = JSON.stringify({ timestamp: "2026-12-15T18:02:00.000Z", message: { content: "task: instagram, instagram-login\nx" } });
+  expect(R.agentTasksOf(first)).toEqual(["instagram", "instagram-login"]);
+  expect(R.agentTaskOf(first)).toBe("instagram");
+  expect(R.agentTasksOf(JSON.stringify({ message: { content: "task: solo\nx, y" } }))).toEqual(["solo"]);
+  const now = Date.parse("2026-12-15T18:10:00Z");
+  const got = R.scanBuilders({ list: () => ["/s/a.jsonl"], mtime: () => now - 1000, head: () => first }, now, ["instagram-login", "other"]);
+  expect([...got.keys()]).toEqual(["instagram-login"]);
+  const since = R.agentsSince({ list: () => ["/s/a.jsonl"], mtime: () => now, head: () => first }, now - 5000, ["instagram", "instagram-login"]);
+  expect(since.map((a: any) => a.id)).toEqual(["instagram", "instagram-login"]);
+});
+test("a task moves only while a builder is seen or a gate run of its open PR is running", () => {
+  const gateRun = { n: 1, state: "OPEN", draft: false, check: { status: "IN_PROGRESS" }, review: null };
+  expect(R.movingOf({ builder: 5, ps: [] })).toBe(true);
+  expect(R.movingOf({ builder: null, ps: [gateRun] })).toBe(true);
+  expect(R.movingOf({ builder: null, ps: [{ ...gateRun, draft: true }] })).toBe(false);
+  expect(R.movingOf({ builder: null, ps: [{ ...gateRun, state: "MERGED" }] })).toBe(false);
+  expect(R.movingOf({ builder: null, ps: [{ ...gateRun, check: { status: "COMPLETED" } }] })).toBe(false);
+});
+test("a task that does not move has no running step: the first step not done waits (still), or none", () => {
+  const steps = () => [{ label: "a", done: true, runs: false }, { label: "b", done: false, runs: true }, { label: "c", done: false, runs: false }];
+  expect(R.stillMarks(steps(), false, "wait").map((s: any) => [s.runs, !!s.waits])).toEqual([[false, false], [false, true], [false, false]]);
+  expect(R.stillMarks(steps(), false, "idle").map((s: any) => [s.runs, !!s.waits])).toEqual([[false, false], [false, false], [false, false]]);
+  expect(R.stillMarks(steps(), true, "builder").map((s: any) => s.runs)).toEqual([false, true, false]);
+});
+test("a step counts as done only when the record proves it; a hand «done» stays a claim, except Yuri's own", () => {
+  const ctx = { migrations: new Set(), ancestors: new Map(), mail: null };
+  const own = [{ label: "claim", done: true }, { label: "his", by: "yuri", done: true }, { label: "merged", pr: 3, is: "merged" }];
+  const by = new Map([[3, { n: 3, merged: true, live: true, draft: false, check: null, review: null }]]);
+  const { steps } = proveSteps({ own, by, ctx, sticky: new Set(), at: new Set(), status: "running" });
+  expect(steps.map((s: any) => [s.done, !!s.unproven, !!s.hand])).toEqual([[false, true, true], [true, false, false], [true, false, false]]);
 });
