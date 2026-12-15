@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
-import { proveSteps, stepKey, readMigrations, readVersion, readAncestor, readMail, cached } from './steps.mjs'
+import { proveSteps, stepKey, readMail } from './steps.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const [OWNER, NAME] = C.repo.split('/')
@@ -48,25 +48,26 @@ const ages = async t => {
   }
   return out
 }
-// The record for the steps: one read of each kind for the whole plan, kept 60 s; a step the record proved before stays done.
-const provenFile = joinPath(STATE, 'proven.json'), cacheFile = joinPath(STATE, 'cache.json')
+// The record for the steps: the slow reads (database, production's commit, GitHub's compare) are kept in cache.json by steps-refresh.mjs, which runs detached; this file only reads that cache and never waits.
+import { spawn } from 'node:child_process'
+const provenFile = joinPath(STATE, 'proven.json'), cacheFile = joinPath(STATE, 'cache.json'), lockFile = joinPath(STATE, 'refresh.lock')
 const sticky = new Set(readJson(provenFile, []))
 let provenChanged = false
 const cache = readJson(cacheFile, {})
-const nowMs = Date.now()
 const allSteps = live.flatMap(t => ((t.steps ?? []).length ? t.steps : []).map(s => ({ t, s })))
 const open = allSteps.filter(x => !sticky.has(stepKey(x.s)))
 const versions = [...new Set(open.map(x => x.s.migration).filter(Boolean))].sort()
-const needLive = open.some(x => x.s.pr && x.s.is === 'live') || live.some(t => !(t.steps ?? []).length && (t.prs ?? []).length)
-const ctx = { migrations: versions.length ? await cached(cache, 'm:' + versions.join(','), nowMs, async () => { const r = await readMigrations(run, C.sqlRead, versions); return r && [...r] }).then(v => v && new Set(v)) : new Set(), ancestors: new Map(), mail: null }
-if (open.some(x => x.s.mail)) ctx.mail = readMail({ exists: existsSync, list: readdirSync, mtime: p => statSync(p).mtimeMs, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadSession)
-if (needLive) {
-  const deployed = await cached(cache, 'version', nowMs, () => readVersion(fetch, C.versionUrl ?? 'https://app.tommos.ai/api/version'))
-  if (deployed) for (const p of prs.map(of)) {
-    if (!p?.merged || !p.mergeOid) continue
-    ctx.ancestors.set(p.mergeOid, await cached(cache, 'a:' + p.mergeOid + '>' + deployed, nowMs, () => readAncestor(run, C.repo, p.mergeOid, deployed)))
-  }
+const age = (p) => { try { return Date.now() - statSync(p).mtimeMs } catch { return Infinity } }
+if (Date.now() - (cache.at ?? 0) > 60000 && age(lockFile) > 90000) {
+  try { mkdirSync(STATE, { recursive: true }); spawn(process.execPath, [new URL('./steps-refresh.mjs', import.meta.url).pathname], { detached: true, stdio: 'ignore', env: process.env }).unref() } catch {}
 }
+const migs = cache.migrations ?? {}
+const ctx = {
+  migrations: !versions.length ? new Set() : versions.every(v => v in migs) ? new Set(versions.filter(v => migs[v])) : null,
+  ancestors: new Map(prs.map(of).filter(p => p?.merged && p.mergeOid).flatMap(p => { const r = cache.anc?.[p.mergeOid] === true ? true : cache.deployed && cache.anc?.[p.mergeOid + '>' + cache.deployed] === false ? false : undefined; return r === undefined ? [] : [[p.mergeOid, r]] })),
+  mail: null,
+}
+if (open.some(x => x.s.mail)) ctx.mail = readMail({ exists: existsSync, list: readdirSync, mtime: p => statSync(p).mtimeMs, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadSession)
 const answer = { at: new Date().toISOString(), ok: !!gq || !prs.length, tasks: {} }
 for (const t of live) {
   const ps = (t.prs ?? []).map(of).filter(Boolean)
@@ -90,6 +91,6 @@ for (const t of live) {
   for (const k of proved) { sticky.add(k); provenChanged = true }
   answer.tasks[t.id] = { working: now.length > 0, now, waits, steps }
 }
-try { mkdirSync(STATE, { recursive: true }); writeFileSync(cacheFile, JSON.stringify(Object.fromEntries(Object.entries(cache).filter(([, v]) => nowMs - v.at < 600000)))); if (provenChanged) writeFileSync(provenFile, JSON.stringify([...sticky])) } catch {}
+try { if (provenChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(provenFile, JSON.stringify([...sticky])) } } catch {}
 try { answer.box = JSON.parse(readFileSync(DIR + '/cores.json', 'utf8')) } catch {}
 console.log(JSON.stringify(answer))
