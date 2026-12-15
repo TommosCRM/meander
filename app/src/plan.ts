@@ -8,7 +8,7 @@ export type Step = { label: string; done: boolean; runs: boolean; red: boolean; 
 export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[] };
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
-export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[] };
+export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[]; line?: string; nag?: boolean };
 export type Box = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: { task: string; title: string; since: string }[] };
 export type Live = { at: string; error: string; tasks: Record<string, LiveTask>; box?: Box };
 
@@ -48,7 +48,7 @@ export function boxOf(v: unknown): Box | undefined {
 export function liveOf(text: string): Live {
   const r = rec(JSON.parse(text));
   const tasks: Record<string, LiveTask> = {};
-  for (const [id, t] of Object.entries(rec(r.tasks))) tasks[id] = { working: rec(t).working === true, now: actsOf(rec(t).now), waits: actsOf(rec(t).waits), steps: stepsOf(rec(t).steps) };
+  for (const [id, t] of Object.entries(rec(r.tasks))) tasks[id] = { working: rec(t).working === true, now: actsOf(rec(t).now), waits: actsOf(rec(t).waits), steps: stepsOf(rec(t).steps), line: aText(rec(t).line), nag: rec(t).nag !== false };
   const box = boxOf(r.box);
   return { at: aText(r.at), error: r.ok === false ? "GitHub не ответил" : "", tasks, ...(box ? { box } : {}) };
 }

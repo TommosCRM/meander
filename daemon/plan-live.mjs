@@ -1,9 +1,10 @@
 // What really runs now, for the pane «План Tommos». Read only: GitHub (GraphQL, the deploys), the builders' transcripts' age, the worktrees' newest file.
 import { execFile } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync, openSync, readSync, closeSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail } from './steps.mjs'
+import { joinPrs, ownSteps, scanBuilders, waitLine, holdsNag, allProven, markDone } from './record.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const [OWNER, NAME] = C.repo.split('/')
@@ -16,13 +17,24 @@ const tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8'))
 let approved = []
 try { approved = JSON.parse(readFileSync(DIR + '/' + C.approvalsFile, 'utf8')).approved ?? [] } catch {}
 const live = tasks.filter(t => approved.includes(t.id) && t.status !== 'done')
-const prs = [...new Set(live.flatMap(t => t.prs ?? []))]
-const q = 'query{repository(owner:"' + OWNER + '",name:"' + NAME + '"){' + prs.map(n => 'p' + n + ':pullRequest(number:' + n + '){number state isDraft mergedAt baseRefName mergeCommit{oid} commits(last:1){nodes{commit{checkSuites(first:30){nodes{checkRuns(first:10){nodes{name status conclusion startedAt}}}}}}}}').join(' ') + '}}'
-const [gq, dep] = await Promise.all([
-  prs.length ? run('gh', ['api', 'graphql', '-f', 'query=' + q]) : null,
+// A PR joins its task by itself (a «Task: <id>» line, the id in the title or body, a branch in the task's trees); a join is kept in joined.json, so a merged PR stays with its task.
+const joinedFile = joinPath(STATE, 'joined.json')
+const joined = readJson(joinedFile, {})
+const prQuery = ns => 'query{repository(owner:"' + OWNER + '",name:"' + NAME + '"){' + ns.map(n => 'p' + n + ':pullRequest(number:' + n + '){number state isDraft mergedAt baseRefName mergeCommit{oid} commits(last:1){nodes{commit{checkSuites(first:30){nodes{checkRuns(first:10){nodes{name status conclusion startedAt}}}}}}}}').join(' ') + '}}'
+const known = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? [])]))]
+const [gq, dep, openJson] = await Promise.all([
+  known.length ? run('gh', ['api', 'graphql', '-f', 'query=' + prQuery(known)]) : null,
   run('gh', ['run', 'list', '--repo', C.repo, '--workflow', 'deploy.yml', '--limit', '12', '--json', 'status,conclusion,createdAt']),
+  run('gh', ['pr', 'list', '--repo', C.repo, '--state', 'open', '--limit', '100', '--json', 'number,title,body,headRefName']),
 ])
+let openPrs = []; try { openPrs = openJson ? JSON.parse(openJson) : [] } catch {}
+let joinedChanged = false
+for (const [id, ns] of joinPrs(live, openPrs)) { const all = [...new Set([...(joined[id] ?? []), ...ns])]; if (all.length !== (joined[id] ?? []).length) { joined[id] = all; joinedChanged = true } }
+const prs = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? [])]))]
 const data = gq ? JSON.parse(gq).data?.repository ?? {} : {}
+const fresh = prs.filter(n => !known.includes(n))
+if (fresh.length) { const g2 = await run('gh', ['api', 'graphql', '-f', 'query=' + prQuery(fresh)]); try { Object.assign(data, JSON.parse(g2).data?.repository ?? {}) } catch {} }
+try { if (joinedChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(joinedFile, JSON.stringify(joined)) } } catch {}
 const deploys = dep ? JSON.parse(dep) : []
 const of = n => {
   const p = data['p' + n]
@@ -36,8 +48,16 @@ const of = n => {
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
 const runsIn = d => cwds.some(c => c === d || c.startsWith(d + '/'))
+// A builder is a Claude Code Agent run whose first prompt line is «task: <id>»: a transcript (or a task output) written in the last 3 minutes. Only the first line and the mtime are read.
+const projectDirs = C.agentsDir ? [C.agentsDir] : [joinPath(homedir(), '.claude/projects', (C.repoDir ?? '').replace(/\//g, '-'))]
+const listDir = d => { try { return readdirSync(d) } catch { return [] } }
+const transcripts = () => [...projectDirs.flatMap(d => listDir(d).map(s => joinPath(d, s, 'subagents')).flatMap(sd => listDir(sd).filter(f => f.endsWith('.jsonl')).map(f => joinPath(sd, f)))),
+  ...listDir(T.replace(/[^/]+\/tasks\/$/, '')).map(s => joinPath(T.replace(/[^/]+\/tasks\/$/, ''), s, 'tasks')).flatMap(td => listDir(td).filter(f => f.endsWith('.output')).map(f => joinPath(td, f)))]
+const headOf = p => { const fd = openSync(p, 'r'); try { const b = Buffer.alloc(16384); const n = readSync(fd, b, 0, b.length, 0); const s = b.toString('utf8', 0, n); const i = s.indexOf('\n'); return i < 0 ? s : s.slice(0, i) } finally { closeSync(fd) } }
+const builders = scanBuilders({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf }, Date.now(), live.map(t => t.id))
 const ages = async t => {
   const out = []
+  if (builders.has(t.id)) out.push({ who: 'сборщик', s: 0 })
   for (const a of t.agents ?? []) { try { const P = T.replace(/[^/]+\/tasks\/$/, ''); const f = [T, ...readdirSync(P).map(d => P + d + '/tasks/')].map(d => d + a + '.output').find(x => { try { statSync(x); return true } catch { return false } }); if (f) out.push({ who: 'сборщик', s: Math.round((Date.now() - statSync(f).mtimeMs) / 1000) }) } catch {} }
   for (const d of t.trees ?? []) if (runsIn(d)) out.push({ who: 'сборщик', s: 0 })
   for (const d of t.dirs ?? []) if (runsIn(d)) out.push({ who: 'фронт', s: 0 })
@@ -54,7 +74,9 @@ const provenFile = joinPath(STATE, 'proven.json'), cacheFile = joinPath(STATE, '
 const sticky = new Set(readJson(provenFile, []))
 let provenChanged = false
 const cache = readJson(cacheFile, {})
-const allSteps = live.flatMap(t => ((t.steps ?? []).length ? t.steps : []).map(s => ({ t, s })))
+const closedPr = new Set(prs.filter(n => data['p' + n]?.state === 'CLOSED'))
+const ownOf = t => ownSteps(t, joined[t.id], closedPr)
+const allSteps = live.flatMap(t => ownOf(t).map(s => ({ t, s })))
 const open = allSteps.filter(x => !sticky.has(stepKey(x.s)))
 const versions = [...new Set(open.map(x => x.s.migration).filter(Boolean))].sort()
 const age = (p) => { try { return Date.now() - statSync(p).mtimeMs } catch { return Infinity } }
@@ -68,9 +90,10 @@ const ctx = {
   mail: null,
 }
 if (open.some(x => x.s.mail)) ctx.mail = readMail({ exists: existsSync, list: readdirSync, mtime: p => statSync(p).mtimeMs, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadSession)
+const finished = []
 const answer = { at: new Date().toISOString(), ok: !!gq || !prs.length, tasks: {} }
 for (const t of live) {
-  const ps = (t.prs ?? []).map(of).filter(Boolean)
+  const ps = [...new Set([...(t.prs ?? []), ...(joined[t.id] ?? [])])].map(of).filter(Boolean)
   const now = [], waits = []
   const at = new Set((await ages(t)).filter(a => a.s < 180).map(a => a.who))
   for (const who of at) now.push({ text: who + ' пишет' })
@@ -86,11 +109,20 @@ for (const t of live) {
     if (!p.check && !p.review && p.base !== 'main') waits.push({ text: '#' + p.n + ' ждёт другого PR' })
   }
   const by = new Map(ps.map(p => [p.n, p]))
-  const own = (t.steps ?? []).length ? t.steps : [...(t.prs ?? []).map(n => ({ label: '#' + n + ' на бою', pr: n, is: 'live' })), ...(t.left ?? []).map(l => ({ label: l, by: 'builder' }))]
+  const own = ownOf(t)
   const { steps, proved } = proveSteps({ own, by, ctx, sticky, at, status: t.status })
   for (const k of proved) { sticky.add(k); provenChanged = true }
-  answer.tasks[t.id] = { working: now.length > 0, now, waits, steps }
+  // «Ждёт» is computed from the record: the first unproven step of a running task decides the line; a hand-written «left» is never read.
+  const w = waitLine({ own, steps, by, builder: builders.get(t.id) ?? null, status: t.status })
+  const first = steps.findIndex(s => !s.done)
+  if (w.line && first >= 0) steps[first].label += ' — ' + w.line
+  if (w.kind === 'wait') waits.unshift({ text: w.line })
+  if (w.kind === 'builder' && !now.some(a => a.text.startsWith('Сборщик работает'))) now.unshift({ text: w.line, since: new Date(builders.get(t.id)).toISOString() })
+  // A task whose every step the record proves is done; the daemon is the one writer of that field.
+  if (allProven(steps) && t.status !== 'done') finished.push(t.id)
+  answer.tasks[t.id] = { working: now.length > 0, now, waits, steps, line: w.line ?? '', nag: !(now.length > 0) && !holdsNag(w.line) }
 }
+try { if (finished.length) { const f = DIR + '/tasks.json'; const text = readFileSync(f, 'utf8'); const out = markDone(text, finished, new Date().toISOString()); writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f); for (const id of finished) answer.tasks[id].done = true } } catch {}
 try { if (provenChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(provenFile, JSON.stringify([...sticky])) } } catch {}
 try { answer.box = JSON.parse(readFileSync(DIR + '/cores.json', 'utf8')) } catch {}
 console.log(JSON.stringify(answer))

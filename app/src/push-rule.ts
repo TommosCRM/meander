@@ -37,7 +37,9 @@ export class ThePushRule {
     }
     // A task in turn that does nothing: since when, by the live look; one push for each stretch of 4 hours of nothing.
     for (const id of s.turn) {
-      if (look.live.tasks[id]?.working) { this.quietSince.delete(id); this.toldStill.delete(id); continue; }
+      // The computed line (the record's «Ждёт: …» or «Сборщик работает») says someone or something moves it: no nag.
+      const l = look.live.tasks[id];
+      if (l?.working || l?.nag === false) { this.quietSince.delete(id); this.toldStill.delete(id); continue; }
       const since = this.quietSince.get(id) ?? now;
       this.quietSince.set(id, since);
       if (now - since >= STILL_FOR_MS && !this.toldStill.has(id)) { this.toldStill.add(id); lines.push("Стоит 4 ч: " + title(id)); }

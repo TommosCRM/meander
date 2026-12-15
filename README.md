@@ -50,6 +50,18 @@ In a `running` task the first step that is not done is ▶ (unless red ✗ or wa
 `done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses. A step the record proved stays
 done (`stateDir/proven.json`). Reads are kept 60 s (`stateDir/cache.json`).
 
+## The plan is read from the record (daemon/record.mjs)
+
+Four things are never written by hand; `plan-live.mjs` reads them from GitHub, the transcripts and the steps:
+
+| What | How |
+|---|---|
+| The PRs of a task | an open PR of the repo whose body has a line `Task: <id>` (or whose title or body names exactly one task id, or whose branch is the last part of a path in a task's `trees`) joins that task; the join is kept in `stateDir/joined.json`. It adds its gates and its deploy as steps (`#N: тесты`, `#N: смысловая проверка`, `#N на бою`) unless a step already names it. |
+| «Ждёт» | for a running task, the first unproven step decides: a pr step «Ждёт: гейты по #N (проверка: …, ревью: …)», a migration «Ждёт: миграция <v>», a mail «Ждёт: письмо от …», `by: yuri` «Ждёт: Юрий (…)», `by: front` «Фронт: …». It stands after that step's label and in `line`; a hand-written `left` is never read. |
+| A builder works | a Claude Code Agent run whose first prompt line is `task: <id>` and whose transcript (`~/.claude/projects/<repo dir>/*/subagents/*.jsonl`, or a task output) was written in the last 3 minutes: «Сборщик работает с HH:MM». Only the first line and the mtime are read (`agentsDir` in the config overrides the folder). |
+| Done | a task whose every step is proven gets `status: "done"` and `doneAt` from the daemon: it is the one writer of that field. |
+| The nags | `nag` is false while the task works or its line is «Ждёт: …» or «Сборщик работает»; the push «Стоит 4 ч» reads it. |
+
 ## The app
 
 Needs [Bun](https://bun.com) 1.3 or later, `node` (for `plan-live.mjs`), and the GitHub CLI `gh`, signed in.

@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from '
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { stepKey, readMigrations, readVersion, readAncestor } from './steps.mjs'
+import { ownSteps } from './record.mjs'
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const STATE = C.stateDir ?? joinPath(homedir(), '.local/state/meander')
 const readJson = (p, d) => { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return d } }
@@ -18,10 +19,11 @@ try {
   const sticky = new Set(readJson(joinPath(STATE, 'proven.json'), []))
   const old = readJson(cacheFile, {})
   const live = tasks.filter(t => approved.includes(t.id) && t.status !== 'done')
-  const prs = [...new Set(live.flatMap(t => t.prs ?? []))]
-  const open = live.flatMap(t => (t.steps ?? []).map(s => s)).filter(s => !sticky.has(stepKey(s)))
+  const joined = readJson(joinPath(STATE, 'joined.json'), {})
+  const prs = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? [])]))]
+  const open = live.flatMap(t => ownSteps(t, joined[t.id], new Set())).filter(s => !sticky.has(stepKey(s)))
   const versions = [...new Set(open.map(s => s.migration).filter(Boolean))].sort()
-  const needLive = open.some(s => s.pr && s.is === 'live') || live.some(t => !(t.steps ?? []).length && (t.prs ?? []).length)
+  const needLive = open.some(s => s.pr && s.is === 'live')
   const next = { at: Date.now(), migrations: { ...(old.migrations ?? {}) }, deployed: old.deployed ?? null, anc: { ...(old.anc ?? {}) } }
   const [owner, name] = C.repo.split('/')
   const jobs = []
