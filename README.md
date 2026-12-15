@@ -33,6 +33,23 @@ and the lead session's name (both said in the messages to the lead), the GitHub 
 the builders' outputs, the alarm file, the time zone, the app's public address and passkey domain, and the command that
 sends the owner a text (it reads the text on stdin; for example a Telegram bot's sender).
 
+## Steps proved by the record
+
+A step in `tasks.json` carries at most one condition; `plan-live.mjs` reads the record and marks it done, so no one has to remember.
+
+| step | done when |
+|---|---|
+| `{"label": "…", "pr": 12, "is": "check"\|"review"\|"open"}` | the check or review passed (or the PR merged) |
+| `{"pr": 12, "is": "merged"}` | the PR is merged |
+| `{"pr": 12, "is": "live"}` | merged AND its merge commit is an ancestor of the commit `versionUrl` serves (GitHub compare) |
+| `{"migration": "20261215090000"}` | a row in `supabase_migrations.schema_migrations` (one read by `sqlRead` for all) |
+| `{"mail": {"from": "wintermute", "since": "2026-12-15T10:00:00Z", "to": "lead"}}` | a file in `mailDir/<to>/{new,done}` named for, or starting with, that sender and newer than `since` |
+| `{"by": "yuri"}` | only when `"done": true` is set by hand; shown as «…» (waiting), never ▶ |
+
+In a `running` task the first step that is not done is ▶ (unless red ✗ or waiting). A step with no condition and no
+`done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses. A step the record proved stays
+done (`stateDir/proven.json`). Reads are kept 60 s (`stateDir/cache.json`).
+
 ## The app
 
 Needs [Bun](https://bun.com) 1.3 or later, `node` (for `plan-live.mjs`), and the GitHub CLI `gh`, signed in.

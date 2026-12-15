@@ -23,8 +23,8 @@ function draw() {
     if (turn.has(t.id)) return { mark: "…", ink: "yellow" };
     return { mark: "·", ink: "dim" };
   };
-  const inkOf = (x: Step) => (x.done ? "green" : x.red ? "red" : x.runs ? "cyan" : "dim");
-  const cellOf = (x: Step) => (x.done ? "█" : x.runs ? (beat % 2 ? "▓" : "▒") : x.red ? "█" : "░");
+  const inkOf = (x: Step) => (x.done ? "green" : x.red ? "red" : x.runs ? "cyan" : x.waits ? "yellow" : "dim");
+  const cellOf = (x: Step) => (x.done ? "█" : x.runs ? (beat % 2 ? "▓" : "▒") : x.red ? "█" : x.waits ? "…" : "░");
   const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
 
   const row = (t: Task) => {
@@ -38,7 +38,7 @@ function draw() {
       h += '<div class="body">';
       if (t.note) h += `<p>${esc(t.note)}</p>`;
       for (const a of t.asks) h += `<p class="red">? ${esc(a)}</p>`;
-      for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : "· "}${esc(x.label)}</p>`;
+      for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
       if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;
       if (t.status !== "done" && told === t.id) h += (t.explain || "Пояснения ещё нет.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
       if (t.status === "done" && told === t.id) h += (t.check || "Как проверить, ещё не написано.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
