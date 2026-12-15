@@ -14,6 +14,6 @@ if (!t) { fs.appendFileSync(C.alarmFile, hm + " #" + n + " merged and is in no t
 const line = "#" + n + " на бою с " + hm + ".";
 t.note = ((t.note || "").replace(new RegExp("#" + n + " на бою с \\d\\d:\\d\\d\\. ?"), "") + " " + line).trim();
 const open = (t.prs || []).filter((p) => p !== n && JSON.parse(sh("gh pr view " + p + " --repo " + C.repo + " --json state")).state === "OPEN");
-if (!open.length && !(t.left || []).length && t.status === "running") t.status = "done";
+if (!open.length && !(t.left || []).length && t.status === "running") { t.status = "done"; t.doneAt = new Date().toISOString(); }
 fs.writeFileSync(PL, JSON.stringify(T, null, 1));
 console.log(t.id + ": " + t.status + " | " + line + (open.length ? " open: " + open.join(",") : "") + ((t.left || []).length ? " left: " + t.left.join("; ") : ""));

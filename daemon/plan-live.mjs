@@ -34,7 +34,7 @@ const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => {
 const runsIn = d => cwds.some(c => c === d || c.startsWith(d + '/'))
 const ages = async t => {
   const out = []
-  for (const a of t.agents ?? []) { try { out.push({ who: 'сборщик', s: Math.round((Date.now() - statSync(T + a + '.output').mtimeMs) / 1000) }) } catch {} }
+  for (const a of t.agents ?? []) { try { const P = T.replace(/[^/]+\/tasks\/$/, ''); const f = [T, ...readdirSync(P).map(d => P + d + '/tasks/')].map(d => d + a + '.output').find(x => { try { statSync(x); return true } catch { return false } }); if (f) out.push({ who: 'сборщик', s: Math.round((Date.now() - statSync(f).mtimeMs) / 1000) }) } catch {} }
   for (const d of t.trees ?? []) if (runsIn(d)) out.push({ who: 'сборщик', s: 0 })
   for (const d of t.dirs ?? []) if (runsIn(d)) out.push({ who: 'фронт', s: 0 })
   for (const d of t.dirs ?? []) {

@@ -37,7 +37,8 @@ function stepsOf(v: unknown): Step[] {
 function tasksOf(text: string): Task[] {
   const all = JSON.parse(text) as unknown
   if (!Array.isArray(all)) throw new Error('tasks.json не список')
-  return all.map(t => {
+  // Yura, 8 Dec 14:52: a task he took off the window («Они мне не нужны») stays in the plan with offScreen, and the window shows none of it.
+  return all.filter(t => !rec(t).offScreen).map(t => {
     const r = rec(t)
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Task['status']) : 'new'
     return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [] }
@@ -186,7 +187,6 @@ export const register: Register = on => {
             {mine ? number.get(t.id) + '. ' : t.status === 'done' ? (p.checked.includes(t.id) ? '✓ ' : '○ ') : '? '}
             {st && <Text color={st.color}>{st.mark + ' '}</Text>}
             {t.asks.length > 0 ? <Text color="red">{t.title}</Text> : t.title}
-            {t.prs.length > 0 && <Text dimColor>{' ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
           </Button>
           {mine && steps.length > 0 && (
             <Text>
@@ -198,6 +198,7 @@ export const register: Register = on => {
           {open === t.id && (
             <Box flexDirection="column" paddingLeft={2}>
               {t.note !== '' && <Text>{t.note}</Text>}
+              {t.prs.length > 0 && <Text dimColor>{'PR ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
               {t.asks.map(a => <Text color="red">{'? ' + a}</Text>)}
               {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : '· ') + s.label}</Text>)}
               {t.source !== '' && <Text dimColor>{t.source}</Text>}
