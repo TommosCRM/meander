@@ -4,7 +4,7 @@
  */
 
 export type Status = "new" | "running" | "blocked" | "done";
-export type Step = { label: string; done: boolean; runs: boolean; red: boolean };
+export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean };
 export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[] };
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
@@ -19,13 +19,14 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 
 export function stepsOf(v: unknown): Step[] {
   if (!Array.isArray(v)) return [];
-  return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true })).filter((s) => s.label !== "");
+  return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true })).filter((s) => s.label !== "");
 }
 
 export function tasksOf(text: string): Task[] {
   const all = JSON.parse(text) as unknown;
   if (!Array.isArray(all)) throw new Error("tasks.json не список");
-  return all.map((t) => {
+  // Yura, 8 Dec 14:52: a task with offScreen is not shown (the window and the phone alike).
+  return all.filter((t) => !rec(t).offScreen).map((t) => {
     const r = rec(t);
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Status) : "new";
     return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [] };

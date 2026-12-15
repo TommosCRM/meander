@@ -31,13 +31,14 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 // A step is done or not: the bar counts steps, never a guess of a share.
 function stepsOf(v: unknown): Step[] {
   if (!Array.isArray(v)) return []
-  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true })).filter(s => s.label !== '')
+  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true })).filter(s => s.label !== '')
 }
 
 function tasksOf(text: string): Task[] {
   const all = JSON.parse(text) as unknown
   if (!Array.isArray(all)) throw new Error('tasks.json не список')
-  return all.map(t => {
+  // Yura, 8 Dec 14:52: a task he took off the window («Они мне не нужны») stays in the plan with offScreen, and the window shows none of it.
+  return all.filter(t => !rec(t).offScreen).map(t => {
     const r = rec(t)
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Task['status']) : 'new'
     return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [] }
@@ -173,8 +174,8 @@ export const register: Register = on => {
       if (turn.has(t.id)) return { mark: '…', color: 'yellow' }
       return { mark: '·', color: undefined }
     }
-    const cellOf = (s: Step) => (s.done ? '█' : s.runs ? (beat % 2 ? '▓' : '▒') : s.red ? '█' : '░')
-    const inkOf = (s: Step) => (s.done ? 'green' : s.red ? 'red' : s.runs ? 'cyan' : undefined)
+    const cellOf = (s: Step) => (s.done ? '█' : s.runs ? (beat % 2 ? '▓' : '▒') : s.red ? '█' : s.waits ? '…' : '░')
+    const inkOf = (s: Step) => (s.done ? 'green' : s.red ? 'red' : s.runs ? 'cyan' : s.waits ? 'yellow' : undefined)
 
     const row = (t: Task) => {
       const mine = number.has(t.id)
@@ -186,7 +187,6 @@ export const register: Register = on => {
             {mine ? number.get(t.id) + '. ' : t.status === 'done' ? (p.checked.includes(t.id) ? '✓ ' : '○ ') : '? '}
             {st && <Text color={st.color}>{st.mark + ' '}</Text>}
             {t.asks.length > 0 ? <Text color="red">{t.title}</Text> : t.title}
-            {t.prs.length > 0 && <Text dimColor>{' ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
           </Button>
           {mine && steps.length > 0 && (
             <Text>
@@ -198,8 +198,9 @@ export const register: Register = on => {
           {open === t.id && (
             <Box flexDirection="column" paddingLeft={2}>
               {t.note !== '' && <Text>{t.note}</Text>}
+              {t.prs.length > 0 && <Text dimColor>{'PR ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
               {t.asks.map(a => <Text color="red">{'? ' + a}</Text>)}
-              {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : '· ') + s.label}</Text>)}
+              {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : s.waits ? '… ' : '· ') + s.label}</Text>)}
               {t.source !== '' && <Text dimColor>{t.source}</Text>}
               {t.status !== 'done' && shown === t.id && t.explain.split('\n').map(line => <Text color="cyan">{line}</Text>)}
               {t.status !== 'done' && shown === t.id && t.explain === '' && <Text color="cyan">Пояснения ещё нет.</Text>}

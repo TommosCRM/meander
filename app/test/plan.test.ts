@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { approvalsOf, canDecline, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay } from "../src/plan";
+import { approvalsOf, canDecline, liveOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay } from "../src/plan";
 
 const who = { owner: "Alex", lead: "lead" };
 const RELAY = theRelay(who);
@@ -65,4 +65,9 @@ describe("the writes of the file of approvals, as the pane makes them", () => {
     expect(approvalsOf('{"approved":["a"],"declined":["d",5]}').declined).toEqual(["d"]);
     expect(approvalsOf('{"approved":["a"]}').declined).toEqual([]);
   });
+});
+
+it("a live step carries waits and unproven as the daemon sends them", () => {
+  const l = liveOf(JSON.stringify({ at: "x", ok: true, tasks: { a: { working: false, now: [], waits: [], steps: [{ label: "y", done: false, runs: false, red: false, waits: true, unproven: false }, { label: "z", done: false, unproven: true }] } } }));
+  expect(l.tasks.a.steps.map((s) => [s.waits, s.unproven])).toEqual([[true, false], [false, true]]);
 });
