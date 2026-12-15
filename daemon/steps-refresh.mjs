@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { stepKey, readMigrations, readVersion, readAncestor } from './steps.mjs'
 import { ownSteps } from './record.mjs'
+import { closeAsks, markAsksDone } from './asks.mjs'
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const STATE = C.stateDir ?? joinPath(homedir(), '.local/state/meander')
 const readJson = (p, d) => { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return d } }
@@ -53,6 +54,27 @@ try {
         else if (r === false) next.anc[o + '>' + next.deployed] = false
       }
     }))
+  })())
+  // Asks close by their proof (the lead no longer empties them): each proof is read at most once a minute, read-only.
+  jobs.push((async () => {
+    const seenFile = joinPath(STATE, 'asks-seen.json')
+    const rd = {
+      sql: sql => C.sqlRead ? (() => { const [cmd, ...args] = C.sqlRead.split(/\s+/); return run(cmd, [...args, sql]) })() : null,
+      http: async url => { try { return (await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8000) })).status } catch { return null } },
+      pr: async n => {
+        const j = await run('gh', ['api', 'repos/' + C.repo + '/pulls/' + n, '--jq', '{merged: .merged, sha: .merge_commit_sha}'])
+        let p; try { p = JSON.parse(j) } catch { return null }
+        if (!p.merged) return { merged: false, live: false }
+        const dep = await readVersion(fetch, C.versionUrl ?? 'https://app.tommos.ai/api/version')
+        return { merged: true, live: dep && p.sha ? (await readAncestor(run, C.repo, p.sha, dep)) === true : false }
+      },
+    }
+    const { done, seen } = await closeAsks(readJson(C.planDir + '/tasks.json', []), readJson(seenFile, {}), Date.now(), rd)
+    writeFileSync(seenFile, JSON.stringify(seen))
+    if (done.length) {
+      const f = C.planDir + '/tasks.json', text = readFileSync(f, 'utf8'), out = markAsksDone(text, done, new Date().toISOString())
+      if (out !== text) { writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f) }
+    }
   })())
   await Promise.all(jobs)
   writeFileSync(cacheFile + '.tmp', JSON.stringify(next))

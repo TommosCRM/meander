@@ -2,6 +2,7 @@
 // Four things come from the record: which PRs a task has, what it waits for («Ждёт»), whether a builder works it, and «done».
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
+import { openAsks, askText } from './asks.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -89,7 +90,7 @@ export function computedLine({ builder, open, asks }) {
   if (builder != null) return { line: 'Сборщик работает с ' + hm(builder), kind: 'builder' }
   const p = (open ?? [])[0]
   if (p) return { line: p.check?.conclusion === 'SUCCESS' && p.review?.conclusion === 'SUCCESS' ? 'Ждёт: слияние #' + p.n : 'Ждёт: гейты по #' + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + gate(p.review) + ')', kind: 'wait' }
-  const a = (asks ?? []).find(x => typeof x === 'string' && x.trim())
+  const a = openAsks(asks).map(askText).find(x => x.trim())
   if (a) return { line: 'Ждёт: Юрий (' + a.trim().slice(0, 80) + ')', kind: 'wait' }
   return { line: null, kind: 'idle' }
 }

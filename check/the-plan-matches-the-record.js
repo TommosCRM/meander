@@ -19,6 +19,8 @@ for (const p of open) {
   if (/dependabot/i.test(p.author?.login || "")) continue;
   if (!inPlan.has(p.number)) out.push(`PR #${p.number} is open and in no task: ${p.title.slice(0, 70)}`);
 }
+// An ask closes by itself from the record when it carries a proof ({sql}, {http, expect}, {pr, is}); one with none waits for the lead's hand.
+for (const t of T) if (t.status !== "done" && (t.asks || []).some((a) => (typeof a === "string" ? a : a && a.text && !a.doneAt ? a.text : "").trim() && !(a && typeof a === "object" && a.proof))) out.push(`ask with no proof: ${t.id}`);
 for (const t of T) {
   if (!["new", "running", "blocked", "done"].includes(t.status)) out.push(`${t.id}: status «${t.status}» is not one the pane knows (new, running, blocked, done): the pane shows it as «ждёт очереди»`);
   const prs = (t.prs || []).map((n) => ({ n, ...state[n] }));
