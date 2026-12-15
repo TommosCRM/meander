@@ -93,6 +93,21 @@ and `state.json` with the passkeys and the hashes of the sessions and the links.
 To install it on an iPhone: open the address in Safari, Share, «Add to Home Screen», then open it from the home screen and
 press «Включить уведомления» to get the pushes.
 
+## The plan hook
+
+`check/the-plan-is-written-true.py` is a Claude Code PreToolUse hook. It refuses a write of `inbox/plan/tasks.json` that adds a step with «runs» by hand, or a task that waits for the owner with an empty «asks». Register it once in `~/.claude/settings.json`, under `hooks.PreToolUse`:
+
+```json
+{
+  "matcher": "Write|Edit",
+  "hooks": [
+    { "type": "command", "command": "/home/claude/projects/meander/check/the-plan-is-written-true.py", "timeout": 10 }
+  ]
+}
+```
+
+Its test: `cd app && bun test`.
+
 ## License
 
 No license is granted yet. All rights reserved.
