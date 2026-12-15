@@ -25,9 +25,9 @@ const known = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] 
 const [gq, dep, openJson] = await Promise.all([
   known.length ? run('gh', ['api', 'graphql', '-f', 'query=' + prQuery(known)]) : null,
   run('gh', ['run', 'list', '--repo', C.repo, '--workflow', 'deploy.yml', '--limit', '12', '--json', 'status,conclusion,createdAt']),
-  run('gh', ['pr', 'list', '--repo', C.repo, '--state', 'open', '--limit', '100', '--json', 'number,title,body,headRefName']),
+  run('gh', ['api', 'repos/' + C.repo + '/pulls?state=open&per_page=100']), // REST: its own rate bucket, apart from GraphQL's
 ])
-let openPrs = []; try { openPrs = openJson ? JSON.parse(openJson) : [] } catch {}
+let openPrs = []; try { openPrs = (openJson ? JSON.parse(openJson) : []).map(p => ({ number: p.number, title: p.title, body: p.body, headRefName: p.head?.ref })) } catch {}
 let joinedChanged = false
 for (const [id, ns] of joinPrs(live, openPrs)) { const all = [...new Set([...(joined[id] ?? []), ...ns])]; if (all.length !== (joined[id] ?? []).length) { joined[id] = all; joinedChanged = true } }
 const prs = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? [])]))]
