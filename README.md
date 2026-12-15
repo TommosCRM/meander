@@ -48,7 +48,13 @@ A step in `tasks.json` carries at most one condition; `plan-live.mjs` reads the 
 
 In a `running` task the first step that is not done is ▶ (unless red ✗ or waiting). A step with no condition and no
 `done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses. A step the record proved stays
-done (`stateDir/proven.json`). Reads are kept 60 s (`stateDir/cache.json`).
+done (`stateDir/proven.json`). Reads are kept 20 s (`stateDir/cache.json`).
+
+## The record reopens, the line is computed
+
+- A `done` task with `doneAt` is reopened by the daemon (status `running`, `doneAt` cleared, the note starts «открыта снова: сборщик HH:MM» or «открыта снова: PR #N») when a builder transcript naming it (`task: <id>`) began after `doneAt` (or went on writing 3 min past it), or a PR with the line `Task: <id>` was opened after `doneAt`. It is done again only when every step is proven, no PR of it is open and no builder works it. Candidates: approved tasks, `doneAt` younger than 72 h.
+- A builder whose transcript ends with an assistant `end_turn` is no builder at once.
+- The line of a task is computed: the first unproven step; else a builder seen, the gates of an open PR, the `asks`. A hand-written `left` line (and a `by: front` step) is read only for 2 h after `leftAt` (else `textAt`); older, it stays in the file and is not shown.
 
 ## The plan is read from the record (daemon/record.mjs)
 
