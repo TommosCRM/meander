@@ -60,11 +60,15 @@ setInterval(() => {
   const loose = ps.filter(p => !mapped.has(p.pid) && !p.cwd.startsWith('/home/claude/actions-runner'))
   const running = [...tasks.map((t, i) => ({ t, i, ps: heavyOf(t) })), { t: { id: 'no-task', title: 'Процессы без задачи' }, i: 999, ps: loose }].filter(x => x.ps.length)
   let verdict = 'ядра в норме'
-  // Stand the lowest: more than 80% busy for three minutes; never the first in the order; one step a minute.
+  // A plan it cannot read freezes and frees nothing by the order (fail-open for the guard; the hook is the one that refuses).
+  const got = turnNow(), read = got ?? lastRead ?? { turn: [], first: null }; if (got) lastRead = got
+  const turn = read.turn, inTurn = new Set(turn)
+  // Stand the lowest: more than 80% busy for three minutes; never the first in the order, never the first task of the turn
+  // that does not pass the turn on (the one meant to take every core); one step a minute.
   if (hist.length >= 36 && busy3 > 0.8 && Date.now() - lastAct > 60000) {
     // A task whose processes take less than half a core is not paused: pausing it frees nothing (a measure that waits on the network).
     const cpuOf = x => { try { return Number(execFileSync('ps', ['-o', 'pcpu=', '-p', x.ps.map(p => p.pid).join(',')], { encoding: 'utf8' }).split('\n').reduce((a, b) => a + (Number(b) || 0), 0)) } catch { return 0 } }
-    const low = running.filter(x => x.i > 0 && !state.stopped.some(s => s.task === x.t.id) && cpuOf(x) >= 50).pop()
+    const low = running.filter(x => x.i > 0 && x.t.id !== read.first && !state.stopped.some(s => s.task === x.t.id) && cpuOf(x) >= 50).pop()
     if (low) { signal(low.ps.map(p => p.pid), 'SIGSTOP', low.t.id); state.stopped.push({ task: low.t.id, title: low.t.title, since: hm(), pids: low.ps.map(p => p.pid) }); say('пауза «' + low.t.title + '»: ядра заняты на ' + Math.round(busy3 * 100) + '% три минуты'); lastAct = Date.now() }
   }
   // Free the highest stood one: more than half of the cores free for a minute.
@@ -73,12 +77,9 @@ setInterval(() => {
     const up = state.stopped.find(s => s.why !== 'order'); if (up) { state.stopped = state.stopped.filter(s => s !== up); signal(up.pids, 'SIGCONT', up.task); say('снята пауза «' + up.title + '»: свободно ' + Math.round((1 - busy1) * 100) + '% ядер'); lastAct = Date.now() }
   }
   // Out of turn: a task below the turn has its heavy processes frozen at once, whatever the cores; back when its turn comes.
-  // A plan it cannot read freezes and frees nothing (fail-open for the guard; the hook is the one that refuses).
-  const fresh = turnNow(), read = fresh ?? lastRead ?? { turn: [], first: null }; if (fresh) lastRead = fresh
-  const turn = read.turn, inTurn = new Set(turn)
-  if (fresh && turn.join(' ') !== lastTurn) { if (lastTurn) say('очередь: ' + turn.length + (read.first ? ' (до «' + read.first + '»)' : '')); lastTurn = turn.join(' ') }
-  if (fresh) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: стоит, пока выше идут задачи') }
-  if (fresh) for (const s of [...state.stopped]) if (s.why === 'order' && inTurn.has(s.task)) { signal(s.pids, 'SIGCONT', s.task); state.stopped = state.stopped.filter(x => x !== s); say('очередь пришла: «' + s.title + '»') }
+  if (got && turn.join(' ') !== lastTurn) { if (lastTurn) say('очередь: ' + turn.length + (read.first ? ' (до «' + read.first + '»)' : '')); lastTurn = turn.join(' ') }
+  if (got) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: стоит, пока выше идут задачи') }
+  if (got) for (const s of [...state.stopped]) if (s.why === 'order' && inTurn.has(s.task)) { signal(s.pids, 'SIGCONT', s.task); state.stopped = state.stopped.filter(x => x !== s); say('очередь пришла: «' + s.title + '»') }
   // A paused task stays paused: a heavy process it starts after the pause joins its frozen cgroup.
   for (const s of state.stopped) { const t = tasks.find(x => x.id === s.task); if (!t) continue; const fresh = heavyOf(t).map(p => p.pid).filter(pid => !s.pids.includes(pid)); if (fresh.length) { signal(fresh, 'SIGSTOP', s.task); s.pids.push(...fresh) } }
   state.stopped = state.stopped.filter(s => s.pids.some(pid => existsSync('/proc/' + pid)))

@@ -20,6 +20,7 @@ describe("one reader of the rule", () => {
     expect(cores).toContain("from './the-turn.mjs'");
     expect(hook).toContain('"the-turn.mjs"');
     for (const own of ["waitsOnOthers", "Math.min(2", "turnOf("]) expect(cores).not.toContain(own);
+    expect(cores).toContain("x.t.id !== read.first");
     for (const own of ["def waits_for_yura", "def the_tasks_that_may_work"]) expect(hook).not.toContain(own);
   });
 });
