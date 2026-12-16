@@ -8,7 +8,7 @@ const steps = [{ label: 'один', done: true }, { label: 'два', done: false
 const TASKS = JSON.stringify([
   { id: 'a', title: 'Первая', status: 'running', note: 'заметка а', source: '', explain: 'Просто.\nИ ясно.', steps, prs: [7, 8] },
   { id: 'b', title: 'Вторая', status: 'new', note: '', source: '' },
-  { id: 'd', title: 'Четвёртая', status: 'new', note: '', source: '', asks: ['Какой порог'] },
+  { id: 'd', title: 'Четвёртая', status: 'new', note: '', source: '', asks: ['Какой порог'], left: ['Фронт: картинка', 'Ждёт: ответ Саши'] },
   { id: 'c', title: 'Третья', status: 'done', note: '', source: '', check: 'Откройте страницу.' },
 ])
 const LIVE = { at: '1970-01-01T00:00:00.000Z', ok: true, tasks: { a: { working: true, now: [{ text: 'тесты #7', since: '1970-01-01T00:00:00.000Z' }], waits: [], steps: [steps[0], { label: 'два', done: false, runs: true }, steps[2]] } } }
@@ -40,8 +40,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'yes-a' })
     for (const id of ['b', 'd']) { await ui.press({ key: 'open-' + id }); await ui.press({ key: 'yes-' + id }) }
     expect(approvals().approved).toEqual(['a', 'b', 'd'])
-    // A task that works says what runs; its running step stands in the bar.
+    // A task that works says what runs; its running step stands in the bar. Its pull requests are read in its opened row.
+    await ui.press({ key: 'open-a' })
     expect(await ui.find({ type: 'Text', text: /#7 #8/ })).toBeTruthy()
+    await ui.press({ key: 'open-d' })
     expect(await ui.find({ type: 'Text', text: /тесты #7|работает/ })).toBeFalsy()
     expect(await ui.find({ type: 'Text', text: /1\/3/ })).toBeTruthy()
     // A task that waits for a decision is red and asks it by a press.
@@ -50,15 +52,26 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'decide-d' })
     expect(prompts.slice(before).join()).toMatch(/Задать вопрос.*Какой порог/)
     expect(await ui.find({ type: 'Button', key: 'decide-b' })).toBeFalsy()
-    // The third waits for its turn and can be started; the second can be paused.
+    // The third waits for its turn and can be started; a task in the turn can be put on Hold.
     expect(await ui.find({ type: 'Button', key: 'open-d' })).toBeTruthy()
     await ui.press({ key: 'start-d' })
     expect(approvals().started).toEqual(['d'])
+    expect((await ui.find({ type: 'Button', key: 'pause-d' }))?.text).toBe('Hold')
+    expect(await ui.find({ type: 'Text', text: /Hold \(0\)/ })).toBeTruthy()
+    // Yura, 16 Dec 2026: a held task leaves the order for the group «Hold», with what it waits for and «Запуск».
     await ui.press({ key: 'pause-d' })
     expect(approvals()).toMatchObject({ paused: ['d'], started: [] })
-    expect(await ui.find({ type: 'Text', text: /⏸/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Утверждено \(2\)/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Hold \(1\)/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Ждёт: ответ Саши/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Фронт: картинка/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /⏸|ПАУЗА/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'yes-d' })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'no-d' })).toBeFalsy()
     await ui.press({ key: 'start-d' })
     expect(approvals()).toMatchObject({ paused: [], started: ['d'] })
+    expect(await ui.find({ type: 'Text', text: /Утверждено \(3\)/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Hold \(0\)/ })).toBeTruthy()
     await ui.press({ key: 'open-a' })
     await ui.press({ key: 'tell-a' })
     expect(await ui.find({ type: 'Text', text: /И ясно/ })).toBeTruthy()

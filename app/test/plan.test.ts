@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { approvalsOf, canDecline, liveOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay } from "../src/plan";
+import { approvalsOf, canDecline, liveOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay, whatItWaitsFor } from "../src/plan";
 
 const who = { owner: "Alex", lead: "lead" };
 const RELAY = theRelay(who);
@@ -32,18 +32,18 @@ describe("the writes of the file of approvals, as the pane makes them", () => {
   });
   it("the order message follows in 15 s, or 3 s for pause and start; its words are the pane's", () => {
     expect([soonAfter({ kind: "approve", id: "a" }), soonAfter({ kind: "pause", id: "a" }), soonAfter({ kind: "start", id: "a" })]).toEqual([15000, 3000, 3000]);
-    expect(theOrderMessage(who, tasks, { approved: ["a", "c"], paused: ["c"], started: [], checked: ["b"], declined: [] })).toBe(RELAY + "Окно плана: Alex нажал в окне. Утверждено, по порядку: 1. A [РАБОТАЕТ]; 2. C [ПАУЗА]. Проверено, работает: B.");
+    expect(theOrderMessage(who, tasks, { approved: ["a", "c"], paused: ["c"], started: [], checked: ["b"], declined: [] })).toBe(RELAY + "Окно плана: Alex нажал в окне. Утверждено, по порядку: 1. A [РАБОТАЕТ]. Hold: C. Проверено, работает: B.");
     expect(theOrderMessage(who, tasks, { approved: [], paused: [], started: [], checked: [], declined: [] })).toBe(RELAY + "Окно плана: Alex нажал в окне. Утверждено, по порядку: ничего.");
     expect(theQuestionMessage(who, tasks[3]!)).toContain("первый из: Q1; Q2.");
   });
   it("the sections, as the pane draws them", () => {
-    expect(sectionsOf(tasks, { ...w, checked: [] })).toEqual({ ok: ["a", "c"], waits: ["d"], ready: ["b"], done: [], turn: ["a"], declined: [] });
+    expect(sectionsOf(tasks, { ...w, checked: [] })).toEqual({ ok: ["a", "c"], waits: ["d"], ready: ["b"], done: [], turn: ["a"], declined: [], hold: [] });
   });
   it("«Отказ» takes the task from approved, paused and started and into declined; it leaves every other section for its own", () => {
     const after = pressed({ ...w, paused: ["a"], started: ["a", "c"], checked: ["b"] }, { kind: "decline", id: "a" }, tasks);
     expect(after).toEqual({ approved: ["b", "c"], paused: [], started: ["c"], checked: ["b"], declined: ["a"] });
     expect(pressed(after, { kind: "decline", id: "a" }, tasks).declined).toEqual(["a"]);
-    expect(sectionsOf(tasks, after)).toEqual({ ok: ["c"], waits: ["d"], ready: [], done: ["b"], turn: ["c"], declined: ["a"] });
+    expect(sectionsOf(tasks, after)).toEqual({ ok: ["c"], waits: ["d"], ready: [], done: ["b"], turn: ["c"], declined: ["a"], hold: [] });
     expect(sectionsOf(tasks, { ...after, declined: ["a", "b", "d"] })).toMatchObject({ ok: ["c"], waits: [], ready: [], done: [], declined: ["a", "b", "d"] });
   });
   it("«Отказ» shows on a task that waits for approval, not on an approved, done or refused one", () => {
@@ -64,6 +64,42 @@ describe("the writes of the file of approvals, as the pane makes them", () => {
   it("the file of approvals reads and keeps declined", () => {
     expect(approvalsOf('{"approved":["a"],"declined":["d",5]}').declined).toEqual(["d"]);
     expect(approvalsOf('{"approved":["a"]}').declined).toEqual([]);
+  });
+});
+
+// Yura, 16 Dec 2026, 13:25 and 18:06: «Если задачи чего-то ждут, не связанного с нами их нужно убирать в отдельный список Hold».
+describe("Hold: a task whose id is in «paused» stands in its own group, out of the order", () => {
+  const held = tasksOf(JSON.stringify([
+    { id: "a", title: "A", status: "running" },
+    { id: "c", title: "C", status: "running", left: ["Фронт: картинка", "Ждёт: Саша шлёт оплаты", "Ждёт: второе"] },
+    { id: "e", title: "E", status: "blocked", left: ["Ждёт: прогрев ящика"] },
+    { id: "d", title: "D", status: "new" },
+    { id: "b", title: "B", status: "done" },
+  ]));
+  const words = { approved: ["a", "c", "b"], paused: ["e", "c", "b"], started: ["c"], checked: [], declined: [] };
+  it("it is in Hold, in the order of «paused»; not in the order, not in the turn, not waiting for approval; a finished one is not held", () => {
+    expect(sectionsOf(held, words)).toEqual({ ok: ["a"], waits: ["d"], ready: ["b"], done: [], turn: ["a"], declined: [], hold: ["e", "c"] });
+  });
+  it("it takes no number: up and down pass over it", () => {
+    const two = { ...words, approved: ["a", "c", "d"] };
+    expect(pressed(two, { kind: "down", id: "a" }, held).approved).toEqual(["d", "c", "a"]);
+  });
+  it("its row says its first «Ждёт: …» line, or nothing", () => {
+    expect(whatItWaitsFor(held[1]!)).toBe("Ждёт: Саша шлёт оплаты");
+    expect(whatItWaitsFor(held[2]!)).toBe("Ждёт: прогрев ящика");
+    expect(whatItWaitsFor(held[0]!)).toBe("");
+    expect(tasksOf('[{"id":"x","left":["Ждёт: y",5]}]')[0]!.left).toEqual(["Ждёт: y"]);
+  });
+  it("«Запуск» takes an approved task from Hold back into the order and the turn", () => {
+    const after = pressed(words, { kind: "start", id: "c" }, held);
+    expect(after).toMatchObject({ paused: ["e", "b"], started: ["c"] });
+    expect(sectionsOf(held, after)).toMatchObject({ ok: ["a", "c"], turn: ["a", "c"], hold: ["e"] });
+  });
+  it("the order message lists the order alone, then «Hold: …»; the word «ПАУЗА» is gone", () => {
+    const said = theOrderMessage(who, held, { ...words, approved: ["a", "c", "d"] });
+    expect(said).toBe(RELAY + "Окно плана: Alex нажал в окне. Утверждено, по порядку: 1. A [РАБОТАЕТ]; 2. D [ждёт очереди]. Hold: E; C.");
+    expect(said).not.toContain("ПАУЗА");
+    expect(theOrderMessage(who, held, { ...words, approved: [], paused: [] })).toBe(RELAY + "Окно плана: Alex нажал в окне. Утверждено, по порядку: ничего.");
   });
 });
 

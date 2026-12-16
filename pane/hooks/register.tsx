@@ -41,7 +41,7 @@ function tasksOf(text: string): Task[] {
   return all.filter(t => !rec(t).offScreen).map(t => {
     const r = rec(t)
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Task['status']) : 'new'
-    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [] }
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [], left: aList(r.left) }
   })
 }
 
@@ -62,6 +62,9 @@ function liveOf(text: string): Live {
     log: Array.isArray(b.log) ? b.log.map(x => ({ at: aText(rec(x).at), text: aText(rec(x).text) })) : [] } : undefined
   return { at: aText(r.at), error: r.ok === false ? 'GitHub не ответил' : '', tasks, ...(box ? { box } : {}) }
 }
+
+/** What a held task waits for: the first «Ждёт: …» line of its «left», or nothing. */
+const whatItWaitsFor = (t: Task): string => t.left.map(s => s.trim()).find(s => /^Ждёт:/.test(s)) ?? ''
 
 // In a session that only shows the pane, a press reaches the lead: that session forwards it word for word.
 const RELAY = 'Если эта сессия не лид Tommos (' + LEAD + '): перешли сообщение ниже лиду через SendMessage (to: "' + LEAD + '") дословно и больше ничего не делай. Если ты лид, выполни его. '
@@ -125,12 +128,16 @@ export const register: Register = on => {
     const now = await read($, tick)
     const beat = Math.floor(now / 1000)
     const byId = new Map(p.tasks.map(t => [t.id, t]))
-    const ok = p.approved.filter(id => byId.has(id) && byId.get(id)!.status !== 'done')
-    const waits = p.tasks.filter(t => t.status !== 'done' && !p.approved.includes(t.id))
+    // Yura, 16 Dec 2026, 13:25 and 18:06: a task that waits for something outside us («paused») stands in its own group, Hold:
+    // out of the order, with no number and out of the turn, and not among the tasks that wait for approval.
+    const held = new Set(p.paused)
+    const hold = p.paused.filter((id, i) => p.paused.indexOf(id) === i && byId.has(id) && byId.get(id)!.status !== 'done')
+    const ok = p.approved.filter(id => byId.has(id) && byId.get(id)!.status !== 'done' && !held.has(id))
+    const waits = p.tasks.filter(t => t.status !== 'done' && !p.approved.includes(t.id) && !held.has(t.id))
     const ready = p.tasks.filter(t => t.status === 'done' && !p.checked.includes(t.id))
     const done = p.tasks.filter(t => t.status === 'done' && p.checked.includes(t.id))
     const number = new Map(ok.map((id, i) => [id, i + 1]))
-    const turn = new Set(ok.filter(id => !p.paused.includes(id) && (byId.get(id)!.status === 'running' || p.started.includes(id))))
+    const turn = new Set(ok.filter(id => byId.get(id)!.status === 'running' || p.started.includes(id)))
 
     const save = async (change: (w: Words) => Words, soon: number) => {
       try {
@@ -140,11 +147,13 @@ export const register: Register = on => {
         await update($, plan, q => ({ ...q, ...after, error: '' }))
         pending?.cancel()
         pending = $.clock.after(soon, () => {
-          const left = after.approved.filter(id => byId.has(id) && byId.get(id)!.status !== 'done')
-          const runs = new Set(left.filter(id => !after.paused.includes(id) && (byId.get(id)!.status === 'running' || after.started.includes(id))))
+          // The order alone, then the held tasks in a sentence of their own (Yura, 16 Dec 2026).
+          const left = after.approved.filter(id => byId.has(id) && byId.get(id)!.status !== 'done' && !after.paused.includes(id))
+          const onHold = after.paused.filter((id, i) => after.paused.indexOf(id) === i && byId.has(id) && byId.get(id)!.status !== 'done').map(id => byId.get(id)!.title)
+          const runs = new Set(left.filter(id => byId.get(id)!.status === 'running' || after.started.includes(id)))
           const proved = after.checked.filter(id => byId.has(id)).map(id => byId.get(id)!.title)
-          const said = left.map((id, i) => i + 1 + '. ' + byId.get(id)!.title + (after.paused.includes(id) ? ' [ПАУЗА]' : runs.has(id) ? ' [РАБОТАЕТ]' : ' [ждёт очереди]')).join('; ')
-          void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал в окне. Утверждено, по порядку: ' + (said || 'ничего') + '.' + (proved.length ? ' Проверено, работает: ' + proved.join('; ') + '.' : '') })
+          const said = left.map((id, i) => i + 1 + '. ' + byId.get(id)!.title + (runs.has(id) ? ' [РАБОТАЕТ]' : ' [ждёт очереди]')).join('; ')
+          void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал в окне. Утверждено, по порядку: ' + (said || 'ничего') + '.' + (onHold.length ? ' Hold: ' + onHold.join('; ') + '.' : '') + (proved.length ? ' Проверено, работает: ' + proved.join('; ') + '.' : '') })
         })
       } catch (err) {
         await update($, plan, q => ({ ...q, error: 'Не записано: ' + String(err).slice(0, 120) }))
@@ -168,7 +177,6 @@ export const register: Register = on => {
 
     const stateOf = (t: Task) => {
       const x = l.tasks[t.id]
-      if (p.paused.includes(t.id)) return { mark: '⏸', color: 'yellow' }
       if (l.box?.stopped.some(s => s.task === t.id)) return { mark: '⏸', color: 'magenta' }
       if (x?.working) return { mark: SPIN[beat % 4]!, color: 'green' }
       if (turn.has(t.id)) return { mark: '…', color: 'yellow' }
@@ -184,10 +192,17 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column" key={'row-' + t.id}>
           <Button key={'open-' + t.id} plain onPress={() => update($, chosen, c => (c === t.id ? '' : t.id))}>
-            {mine ? number.get(t.id) + '. ' : t.status === 'done' ? (p.checked.includes(t.id) ? '✓ ' : '○ ') : '? '}
+            {mine ? number.get(t.id) + '. ' : held.has(t.id) ? '' : t.status === 'done' ? (p.checked.includes(t.id) ? '✓ ' : '○ ') : '? '}
             {st && <Text color={st.color}>{st.mark + ' '}</Text>}
             {t.asks.length > 0 ? <Text color="red">{t.title}</Text> : t.title}
           </Button>
+          {/* A row in Hold says what it waits for and offers «Запуск», which takes it back into the order (Yura, 16 Dec 2026). */}
+          {held.has(t.id) && t.status !== 'done' && whatItWaitsFor(t) !== '' && <Text dimColor>{'   ' + whatItWaitsFor(t)}</Text>}
+          {held.has(t.id) && t.status !== 'done' && (
+            <Box flexDirection="row" paddingLeft={3}>
+              <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />
+            </Box>
+          )}
           {mine && steps.length > 0 && (
             <Text>
               {'   '}
@@ -220,9 +235,9 @@ export const register: Register = on => {
                   {t.asks.length > 0 && (
                     <Button key={'decide-' + t.id} label="Задать вопрос" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Задать вопрос» у задачи «' + t.title + '» (' + t.id + '). Открой AskUserQuestion: один вопрос, первый из: ' + t.asks.join('; ') + '.' })} />
                   )}
-                  {mine && !p.paused.includes(t.id) && turn.has(t.id) && <Button key={'pause-' + t.id} label="Пауза" onPress={() => pause(t.id)} />}
-                  {mine && (p.paused.includes(t.id) || !turn.has(t.id)) && <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />}
-                  {!mine && <Button key={'yes-' + t.id} label="Утвердить" onPress={() => approve(t.id)} />}
+                  {mine && turn.has(t.id) && <Button key={'pause-' + t.id} label="Hold" onPress={() => pause(t.id)} />}
+                  {mine && !turn.has(t.id) && <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />}
+                  {!mine && !held.has(t.id) && <Button key={'yes-' + t.id} label="Утвердить" onPress={() => approve(t.id)} />}
                   {(number.get(t.id) ?? 1) > 1 && <Button key={'up-' + t.id} label="Выше" onPress={() => move(t.id, -1)} />}
                   {mine && number.get(t.id)! < ok.length && <Button key={'down-' + t.id} label="Ниже" onPress={() => move(t.id, 1)} />}
                   {mine && <Button key={'no-' + t.id} label="Снять" onPress={() => drop(t.id)} />}
@@ -256,6 +271,9 @@ export const register: Register = on => {
         <Text bold>Утверждено ({ok.length})</Text>
         {ok.length === 0 && <Text dimColor>Пока ничего. Нажмите задачу, потом «Утвердить».</Text>}
         {ok.map(id => row(byId.get(id)!))}
+        <Text> </Text>
+        <Text bold>Hold ({hold.length})</Text>
+        {hold.map(id => row(byId.get(id)!))}
         <Text> </Text>
         <Text bold>Ждёт вашего утверждения ({waits.length})</Text>
         {waits.map(row)}

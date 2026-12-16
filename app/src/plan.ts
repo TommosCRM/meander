@@ -5,7 +5,7 @@
 
 export type Status = "new" | "running" | "blocked" | "done";
 export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean };
-export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[] };
+export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[] };
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[]; line?: string; nag?: boolean };
@@ -31,7 +31,7 @@ export function tasksOf(text: string): Task[] {
   return all.filter((t) => !rec(t).offScreen).map((t) => {
     const r = rec(t);
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Status) : "new";
-    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: openAskTexts(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [] };
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: openAskTexts(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [], left: aList(r.left) };
   });
 }
 
@@ -58,18 +58,25 @@ export function liveOf(text: string): Live {
 /** «Отказ» shows only on a task that waits for approval: not approved, not done, not refused. */
 export const canDecline = (t: Task, w: Words) => t.status !== "done" && !w.approved.includes(t.id) && !w.declined.includes(t.id);
 
+/** What a held task waits for: the first «Ждёт: …» line of its «left», or nothing. */
+export const whatItWaitsFor = (t: Task): string => t.left.map((s) => s.trim()).find((s) => /^Ждёт:/.test(s)) ?? "";
+
 /** The sections of the pane, by its own rules. */
 export function sectionsOf(tasks: Task[], w: Words) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   // A refused task («Отказ») leaves every list but its own.
   const no = new Set(w.declined);
-  const ok = w.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done" && !no.has(id));
-  const waits = tasks.filter((t) => t.status !== "done" && !w.approved.includes(t.id) && !no.has(t.id));
+  // Yura, 16 Dec 2026, 13:25 and 18:06: a task that waits for something outside us («paused») stands in its own group, Hold:
+  // out of the order, with no number and out of the turn, and not among the tasks that wait for approval.
+  const held = new Set(w.paused);
+  const hold = w.paused.filter((id, i) => w.paused.indexOf(id) === i && byId.has(id) && byId.get(id)!.status !== "done" && !no.has(id));
+  const ok = w.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done" && !no.has(id) && !held.has(id));
+  const waits = tasks.filter((t) => t.status !== "done" && !w.approved.includes(t.id) && !no.has(t.id) && !held.has(t.id));
   const ready = tasks.filter((t) => t.status === "done" && !w.checked.includes(t.id) && !no.has(t.id));
   const done = tasks.filter((t) => t.status === "done" && w.checked.includes(t.id) && !no.has(t.id));
   const declined = tasks.filter((t) => no.has(t.id));
-  const turn = ok.filter((id) => !w.paused.includes(id) && (byId.get(id)!.status === "running" || w.started.includes(id)));
-  return { ok, waits: waits.map((t) => t.id), ready: ready.map((t) => t.id), done: done.map((t) => t.id), turn, declined: declined.map((t) => t.id) };
+  const turn = ok.filter((id) => byId.get(id)!.status === "running" || w.started.includes(id));
+  return { ok, waits: waits.map((t) => t.id), ready: ready.map((t) => t.id), done: done.map((t) => t.id), turn, declined: declined.map((t) => t.id), hold };
 }
 
 // ---- The presses: each one the pane's own change of the four lists, and how soon its order message follows. ----
@@ -110,11 +117,13 @@ export const theRelay = (who: Who) => "Если эта сессия не лид 
 
 export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
   const byId = new Map(tasks.map((t) => [t.id, t]));
-  const left = after.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done");
-  const runs = new Set(left.filter((id) => !after.paused.includes(id) && (byId.get(id)!.status === "running" || after.started.includes(id))));
+  // The order alone, then the held tasks in a sentence of their own (Yura, 16 Dec 2026).
+  const left = after.approved.filter((id) => byId.has(id) && byId.get(id)!.status !== "done" && !after.paused.includes(id));
+  const held = after.paused.filter((id, i) => after.paused.indexOf(id) === i && byId.has(id) && byId.get(id)!.status !== "done").map((id) => byId.get(id)!.title);
+  const runs = new Set(left.filter((id) => byId.get(id)!.status === "running" || after.started.includes(id)));
   const proved = after.checked.filter((id) => byId.has(id)).map((id) => byId.get(id)!.title);
-  const said = left.map((id, i) => i + 1 + ". " + byId.get(id)!.title + (after.paused.includes(id) ? " [ПАУЗА]" : runs.has(id) ? " [РАБОТАЕТ]" : " [ждёт очереди]")).join("; ");
-  return theRelay(who) + "Окно плана: " + who.owner + " нажал в окне. Утверждено, по порядку: " + (said || "ничего") + "." + (proved.length ? " Проверено, работает: " + proved.join("; ") + "." : "");
+  const said = left.map((id, i) => i + 1 + ". " + byId.get(id)!.title + (runs.has(id) ? " [РАБОТАЕТ]" : " [ждёт очереди]")).join("; ");
+  return theRelay(who) + "Окно плана: " + who.owner + " нажал в окне. Утверждено, по порядку: " + (said || "ничего") + "." + (held.length ? " Hold: " + held.join("; ") + "." : "") + (proved.length ? " Проверено, работает: " + proved.join("; ") + "." : "");
 }
 export const theDeclineMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Отказ» у задачи «" + t.title + "» (" + t.id + "). Это решение: задачу не делать. Останови её сборщиков, закрой её открытые PR с причиной, запиши отказ в inbox и в заметку задачи.";
 export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";

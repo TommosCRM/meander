@@ -1,8 +1,10 @@
 # Meander
 
 Meander shows a team's plan of work to its owner, on the desktop beside an AI coding session and on the phone, and lets the
-owner steer it: approve a task, put tasks in order, pause or start one, mark a finished one as checked, or ask the lead
-session a question. It shows live what runs now: the pull requests, their tests and reviews, the deploys, and how busy the
+owner steer it: approve a task, put tasks in order, put one on Hold or start it again, mark a finished one as checked, or ask
+the lead session a question. A task on Hold (its id in `paused`) waits for something outside the team: it stands in its own
+group «Hold» under the approved list, with no number, out of the turn of the cores, and its row says its first «Ждёт: …» line
+of `left` and offers «Запуск». It shows live what runs now: the pull requests, their tests and reviews, the deploys, and how busy the
 machine's CPU is. It was made for the sessions that build Tommos.
 
 The plan lives in a folder of plain files that Meander reads and writes:
@@ -88,7 +90,7 @@ What it does:
 - a press writes the file of approvals as the pane does: the four lists change, every other field stays, with the moment
   of the write;
 - a press that speaks to the lead appends one line to `presses.jsonl`, in the pane's own words: «Задать вопрос», «Всё равно
-  непонятно», and the order message that follows a press (15 s after the last press, 3 s after «Пауза» or «Запуск»). The
+  непонятно», and the order message that follows a press (15 s after the last press, 3 s after «Hold» or «Запуск»; it lists the order, then the held tasks after «Hold:»). The
   pane reads that file and passes each line to the lead;
 - pushes the phone only when a task becomes «Готово, проверяй», when a task's tests go red, when its pull request has a
   conflict with main, or when a task in turn does nothing for 4 hours; at most one push in 10 minutes (what comes inside
