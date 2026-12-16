@@ -1,0 +1,14 @@
+[
+ {
+  "id": "top",
+  "title": "The top task, not full",
+  "status": "running",
+  "steps": []
+ },
+ {
+  "id": "lower",
+  "title": "A lower task",
+  "status": "running",
+  "steps": []
+ }
+]

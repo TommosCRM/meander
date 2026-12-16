@@ -128,6 +128,33 @@ press «Включить уведомления» to get the pushes.
 
 Its test: `cd app && bun test`.
 
+## The turn of the order
+
+One rule says which tasks of the owner's order may work now: `daemon/the-turn.mjs`. The CPU guard imports it (copy it beside
+`the-cores.mjs` wherever that one runs), and the hook of Agent runs it. Nothing else holds an order of its own.
+
+- The order is the file of approvals' `approved`, minus `paused`, minus the tasks that are done.
+- A task **passes the turn on** when it waits for the owner (status `blocked`, or its first open step is `"by": "yuri"`), or
+  when the lead writes that it cannot use more cores now: `"full": {"why": "<the serial step or outside wait that holds it>",
+  "at": "<ISO>"}` in `tasks.json`. A `full` is read for 30 minutes from `at`, and only with a `why` of 20 characters or more.
+- **The turn** is the order up to and including the first task that does not pass the turn on. There is no fixed width.
+- The CPU guard freezes the heavy processes of a task below the turn, and frees them when the turn reaches it (`cores.json`
+  `turn`, `first`).
+- A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
+  it only while the 1-minute load is under 70% of the cores. A refusal names the task above that is not full and tells the
+  lead to split it into parallel parts or to write its `full`.
+
+## The order hook
+
+`check/a-builder-works-only-the-top-tasks.py` is a PreToolUse hook of `Agent|Task`. A builder's brief names its task in a line
+`task: <id>`; a brief with none is refused. Read-only agent types pass. On its own error it refuses (fail-closed). It needs
+`node` for the rule. Register it as the plan hook above, with `"matcher": "Agent|Task"` and the command
+`python3 /home/claude/projects/meander/check/a-builder-works-only-the-top-tasks.py`. `MEANDER_PLAN`, `MEANDER_LOAD` and
+`MEANDER_CORES` override the plan's folder, the load and the cores for one run; `app/test/fixtures/the-turn` is a plan where
+the top task works and the lower one is refused.
+
+Its tests: `cd app && bun test`.
+
 ## License
 
 No license is granted yet. All rights reserved.
