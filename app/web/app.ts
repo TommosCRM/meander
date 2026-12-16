@@ -1,5 +1,5 @@
 // «План Tommos» on the phone: the pane's sections, rows and buttons, drawn from the look the server sends by SSE.
-import { canDecline, sectionsOf, type Live, type Step, type Task, type Words } from "../src/plan";
+import { canDecline, sectionsOf, whatItWaitsFor, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type View = { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] };
 let view: View | null = null, chosen = "", told = "", beat = 0, saying = "";
@@ -14,10 +14,9 @@ function draw() {
   const byId = new Map(v.tasks.map((t) => [t.id, t]));
   const s = sectionsOf(v.tasks, w);
   const number = new Map(s.ok.map((id, i) => [id, i + 1]));
-  const turn = new Set(s.turn), declined = new Set(s.declined);
+  const turn = new Set(s.turn), declined = new Set(s.declined), held = new Set(s.hold);
   const stale = l.at !== "" && Date.now() - Date.parse(l.at) > STALE_MS;
   const stateOf = (t: Task) => {
-    if (w.paused.includes(t.id)) return { mark: "⏸", ink: "yellow" };
     if (l.box?.stopped.some((x) => x.task === t.id)) return { mark: "↓", ink: "magenta" };
     if (l.tasks[t.id]?.working) return { mark: SPIN[beat % 4]!, ink: "green" };
     if (turn.has(t.id)) return { mark: "…", ink: "yellow" };
@@ -31,8 +30,14 @@ function draw() {
     const mine = number.has(t.id);
     const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps;
     const st = mine ? stateOf(t) : null;
-    const lead = mine ? number.get(t.id) + ". " : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
+    const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
     let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${t.asks.length ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
+    // A row in Hold says what it waits for and offers «Запуск», which takes it back into the order (Yura, 16 Dec 2026).
+    if (held.has(t.id)) {
+      const waits = whatItWaitsFor(t);
+      if (waits) h += `<p class="dim">${esc(waits)}</p>`;
+      h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
+    }
     if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${steps.filter((x) => x.done).length}/${steps.length}</span></div>`;
     if (chosen === t.id) {
       h += '<div class="body">';
@@ -48,12 +53,16 @@ function draw() {
         b.push(button("Проверил = работает", "works", t.id, "primary"));
       }
       if (declined.has(t.id)) b.push(button("Вернуть", "restore", t.id));
-      if (t.status !== "done") {
+      if (t.status !== "done" && held.has(t.id)) {
         if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
         if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
         if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
-        if (mine && !w.paused.includes(t.id) && turn.has(t.id)) b.push(button("Пауза", "pause", t.id));
-        if (mine && (w.paused.includes(t.id) || !turn.has(t.id))) b.push(button("Запуск", "start", t.id));
+      } else if (t.status !== "done") {
+        if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
+        if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
+        if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
+        if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
+        if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
         if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));
         if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
         if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
@@ -77,6 +86,7 @@ function draw() {
   }
   const section = (title: string, ids: string[], empty = "") => `<h2>${title} (${ids.length})</h2>` + (ids.length ? ids.map((id) => row(byId.get(id)!)).join("") : empty ? `<p class="dim">${empty}</p>` : "");
   h += section("Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
+  h += section("Hold", s.hold);
   h += section("Ждёт вашего утверждения", s.waits);
   h += section("Готово, проверяй", s.ready);
   h += section("Завершено", s.done);

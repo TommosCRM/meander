@@ -26,8 +26,10 @@ export class ThePushRule {
     const s = sectionsOf(look.tasks, look.words);
     const byId = new Map(look.tasks.map((t) => [t.id, t]));
     const title = (id: string) => byId.get(id)?.title || id;
-    const red = new Set(s.ok.filter((id) => { const l = look.live.tasks[id]; return !!l && (l.steps.some((x) => x.red) || l.waits.some((w) => RED.test(w.text))); }));
-    const conflict = new Set(s.ok.filter((id) => look.conflicts.has(id)));
+    // A held task that is approved is watched as before it was held: its red tests and its conflict still push.
+    const watched = [...s.ok, ...s.hold.filter((id) => look.words.approved.includes(id))];
+    const red = new Set(watched.filter((id) => { const l = look.live.tasks[id]; return !!l && (l.steps.some((x) => x.red) || l.waits.some((w) => RED.test(w.text))); }));
+    const conflict = new Set(watched.filter((id) => look.conflicts.has(id)));
     const ready = new Set(s.ready);
     const lines: string[] = [];
     if (this.seen) {
