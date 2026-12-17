@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 // @ts-expect-error plain module
-import { joinPrs, ownSteps, agentTaskOf, scanBuilders, waitLine, holdsNag, markDone, projectDirsOf } from "../../daemon/record.mjs";
+import { joinPrs, ownSteps, agentTaskOf, scanBuilders, waitLine, holdsNag, markDone, projectDirsOf, allProven } from "../../daemon/record.mjs";
 // @ts-expect-error plain module
 import { proveSteps } from "../../daemon/steps.mjs";
 import { ThePushRule, STILL_FOR_MS } from "../src/push-rule";
@@ -220,4 +220,12 @@ test("ownSteps: a task's PR of another repo is its own line; a word is not made 
 test("projectDirsOf: the front's session (front/) and the worktrees beside the repo are read too, no other project", () => {
   const names = ["-home-claude-projects-the-crm", "-home-claude-projects-the-crm-front", "-home-claude-projects-the-crm-wt-fixer", "-home-claude-projects-meander", "-home-claude-projects-the-crmx"];
   expect(projectDirsOf(names, "-home-claude-projects-the-crm")).toEqual(["-home-claude-projects-the-crm", "-home-claude-projects-the-crm-front", "-home-claude-projects-the-crm-wt-fixer"]);
+});
+
+test("a line aside holds no task open and decides no «Ждёт»", () => {
+  expect(allProven([{ done: true }, { done: false, aside: true }])).toBe(true);
+  expect(allProven([{ done: false, aside: true }])).toBe(false);
+  const own = [{ label: "x", pr: "tommos-site#389" }, { label: "#5", pr: "#5", is: "merged" }];
+  const w = waitLine({ own, steps: [{ done: false, aside: true }, { done: false }], by: new Map([[5, { merged: false, check: null, review: null }]]), builder: null, status: "running" });
+  expect(w.line).toContain("Ждёт: гейты по #5 ");
 });

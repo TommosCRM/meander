@@ -16,9 +16,12 @@ test("live: merged AND its merge commit is an ancestor of production; unread say
   const merged = [pr({ merged: true })];
   expect(go(own, { prs: merged, ctx: { ancestors: new Map([["m1", true]]) } }).steps[0].done).toBe(true);
   expect(go(own, { prs: merged, ctx: { ancestors: new Map([["m1", false]]) } }).steps[0]).toMatchObject({ done: false, runs: true, unread: false });
-  const unread = go(own, { prs: merged }).steps[0];
-  expect(unread).toMatchObject({ done: false, unread: true });
-  expect(unread.label).toContain("не прочитано");
+  // Not compared yet: a wait for the next slow read, not a failed read; it says so and stays in the count as not done.
+  const pending = go(own, { prs: merged }).steps[0];
+  expect(pending).toMatchObject({ done: false, unread: false });
+  expect(pending.label).toContain("выкладка ещё не сверена");
+  // The PR itself not read: unread.
+  expect(go(own, {}).steps[0]).toMatchObject({ done: false, unread: true });
   expect(go(own, { prs: [pr({})], ctx: { ancestors: new Map([["m1", true]]) } }).steps[0].done).toBe(false);
 });
 
@@ -191,4 +194,18 @@ test("readPrsKept: a kept merged PR is not asked; a new merged PR is kept; after
   expect(r.error).toContain("rate limit");
   expect(Object.keys(kept).map(Number)).toEqual([1, 4, 5]);
   expect(r.changed).toBe(true);
+});
+
+test("readPrsKept: no new read starts after the time budget; the rest is named", async () => {
+  let t = 0;
+  const run = async (_: string, a: string[]) => { t += 7000; const ns = [...a[3].matchAll(/number:([0-9]+)/g)].map((m) => +m[1]); return JSON.stringify({ data: { repository: Object.fromEntries(ns.map((n) => ["p" + n, { number: n, state: "OPEN" }])) } }); };
+  const r = await readPrsKept(run, "TommosCRM/tommos", [1, 2, 3, 4, 5, 6], "number state", {}, 2, 12000, () => t);
+  expect(Object.keys(r.got).map(Number)).toEqual([1, 2, 3, 4]);
+  expect(r.miss[5]).toContain("не успели");
+});
+
+test("a line aside (another repo) is never the step in hand", () => {
+  const s = go([{ label: "x", pr: "tommos-site#389" }, { label: "m", migration: "20261215090000" }], { ctx: { repo: "TommosCRM/tommos" }, status: "running" }).steps;
+  expect(s[0]).toMatchObject({ aside: true, runs: false });
+  expect(s[1].runs).toBe(true);
 });

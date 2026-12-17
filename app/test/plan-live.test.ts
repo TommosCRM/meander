@@ -27,6 +27,7 @@ if (a[0] === "api" && a[1] === "graphql") {
   process.stdout.write(JSON.stringify(errors.length ? { data: { repository: repo }, errors } : { data: { repository: repo } }));
   process.exit(errors.length ? 1 : 0);
 }
+if (a[0] === "api" && /pulls\\?state=open/.test(a[1]) && process.env.FAKE_GH_OPEN_PR) { process.stdout.write(JSON.stringify([{ number: +process.env.FAKE_GH_OPEN_PR, title: "x", body: "Task: a", head: { ref: "x" } }])); process.exit(0); }
 process.stdout.write("[]");
 `;
 
@@ -51,7 +52,7 @@ function aPlan(tasks: object[], env: Record<string, string> = {}) {
     const count = (id: string) => { const s = out.tasks[id].steps as any[]; return { done: s.filter((x) => x.done).length, all: s.length, unread: s.filter((x) => x.unread).length, hand: s.filter((x) => x.hand).length }; };
     return { out, calls, count, gql: calls.filter((c) => c[1] === "graphql") };
   };
-  return { ...once(), again: once };
+  return { ...once(), again: once, tasksNow: () => JSON.parse(readFileSync(join(plan, "tasks.json"), "utf8")) as any[] };
 }
 
 const TASKS = [
@@ -117,4 +118,16 @@ test("a merged PR is read once and kept; an open PR is asked each time; many PRs
   expect((second.gql[0].join(" ").match(/pullRequest\(/g) ?? []).length).toBe(1);
   expect(second.count("m")).toEqual({ done: 45, all: 46, unread: 0, hand: 0 });
   expect(second.count("o")).toEqual({ done: 1, all: 2, unread: 0, hand: 0 });
+});
+
+test("a refused read with a newly joined PR still answers, and asks GitHub no more", () => {
+  const { out, gql, count } = aPlan([TASKS[0]], { FAKE_GH_MODE: "ratelimit", FAKE_GH_OPEN_PR: "15" });
+  expect(out.ok).toBe(false);
+  expect(gql.length).toBe(1);
+  expect(count("a")).toMatchObject({ done: 0, unread: 5 });
+});
+
+test("a task whose only open line is a PR of another repo is closed by the record", () => {
+  const { tasksNow } = aPlan([TASKS[1]]);
+  expect(tasksNow().find((t) => t.id === "b").status).toBe("done");
 });

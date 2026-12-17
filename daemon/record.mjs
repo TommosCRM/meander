@@ -106,14 +106,15 @@ export function computedLine({ builder, open, asks }) {
 /** fresh: the hand words of the task are younger than 2 h; open: the task's open PRs; asks: its questions. */
 export function waitLine({ own, steps, by, builder, status, fresh = true, open = [], asks = [] }) {
   if (status !== 'running') return { line: null, kind: null }
-  const i = steps.findIndex(s => !s.done)
+  const i = steps.findIndex(s => !s.done && !s.aside)
   if (i < 0) return computedLine({ builder, open, asks })
-  const s = own[i], p = s.pr ? by.get(s.pr) : null
+  const s = own[i], p = s.pr ? by.get(prRef(s.pr).n ?? s.pr) : null
   const working = builder != null ? 'Сборщик работает с ' + hm(builder) : null
   if (s.pr) {
     if (steps[i].red && working) return { line: working, kind: 'builder' }
-    if (p?.merged) return { line: 'Ждёт: выкладка #' + s.pr + ' на бою', kind: 'wait' }
-    return { line: 'Ждёт: гейты по #' + s.pr + ' (проверка: ' + gate(p?.check) + ', ревью: ' + gate(p?.review) + ')', kind: 'wait' }
+    const n = prRef(s.pr).n ?? s.pr
+    if (p?.merged) return { line: 'Ждёт: выкладка #' + n + ' на бою', kind: 'wait' }
+    return { line: 'Ждёт: гейты по #' + n + ' (проверка: ' + gate(p?.check) + ', ревью: ' + gate(p?.review) + ')', kind: 'wait' }
   }
   if (s.migration) return { line: 'Ждёт: миграция ' + s.migration, kind: 'wait' }
   if (s.mail) return { line: 'Ждёт: письмо от ' + s.mail.from, kind: 'wait' }
@@ -129,7 +130,7 @@ export const movingOf = ({ builder, ps }) => builder != null || (ps ?? []).some(
 export function stillMarks(steps, moving, kind) {
   if (moving) return steps
   for (const s of steps) s.runs = false
-  if (kind === 'wait' || kind === 'front') { const first = steps.find(s => !s.done && !s.red); if (first) first.waits = true }
+  if (kind === 'wait' || kind === 'front') { const first = steps.find(s => !s.done && !s.red && !s.aside); if (first) first.waits = true }
   return steps
 }
 
@@ -137,7 +138,7 @@ export function stillMarks(steps, moving, kind) {
 export const holdsNag = line => /^(Ждёт:|Сборщик работает)/.test(line ?? '')
 
 // ---- 4. A task whose every step is proven is done ----
-export const allProven = steps => steps.length > 0 && steps.every(s => s.done)
+export const allProven = steps => steps.some(s => !s.aside) && steps.every(s => s.done || s.aside)
 /** Done: every step proven, no builder works it, and no PR of it is open. ps: [{state}]. */
 export const mayClose = ({ steps, builder, ps }) => allProven(steps) && builder == null && !(ps ?? []).some(p => p.state === 'OPEN')
 

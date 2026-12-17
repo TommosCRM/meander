@@ -38,7 +38,6 @@ function whyUnread(s, ctx, ref, p) {
   if (s.migration) return 'миграция ' + s.migration
   if (s.mail) return 'письмо от ' + s.mail.from
   if (ref && !p) { const w = ctx.why?.(ref.n); return '#' + ref.n + (w ? ': ' + w : '') }
-  if (ref && s.is === 'live') return '#' + ref.n + ' на бою: выкладка ещё не сверена'
   return s.label
 }
 
@@ -77,20 +76,24 @@ export function proveSteps({ own, by, ctx, sticky, at, status }) {
     // Done is what the record proves (or Yuri's own step, done by hand). A hand «done» of anyone else is a claim: it counts for nothing, and the step says so (hand).
     const done = proof === true || sticky.has(key) || (s.done === true && s.by === 'yuri')
     const hand = !done && s.done === true
-    const unread = !done && proof === null && hasCondition(s)
-    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}) }
+    // A merged PR whose deploy is not compared yet waits for the next slow read: that is a wait, not a failed read.
+    const pending = !done && proof === null && !!p && s.is === 'live' && p.merged
+    const unread = !done && proof === null && hasCondition(s) && !pending
+    // A PR of another repo, or a word, is a line aside: never done, never the step in hand, never holding the task open.
+    const aside = !!ref && !ref.n
+    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}), ...(aside ? { aside: true } : {}) }
     // A step that could not be read says so; one of another repo or with no number says that instead; a hand «done» with no proof says so (it is not counted as done).
-    const said = unread ? (ref?.foreign ? ': PR другого репозитория, окно его не читает' : ref && !ref.n ? ': не номер PR' : ': не прочитано') : hand && !hasCondition(s) ? ': отмечен рукой, без доказательства' : ''
+    const said = unread ? (ref?.foreign ? ': PR другого репозитория, окно его не читает' : ref && !ref.n ? ': не номер PR' : ': не прочитано') : pending ? ': выкладка ещё не сверена' : hand && !hasCondition(s) ? ': отмечен рукой, без доказательства' : ''
     if (!p || done) return { label: s.label + said, ...base, runs: !done && !s.pr && s.by === 'front' && at.has('фронт') }
     const act = !p.draft && ((s.is === 'check' && p.check?.status === 'IN_PROGRESS') || (s.is === 'review' && p.review?.status === 'IN_PROGRESS') || (s.is === 'live' && (p.merged || p.check?.status === 'IN_PROGRESS' || p.review?.status === 'IN_PROGRESS')))
     const failed = !p.draft && (((s.is === 'check' || s.is === 'live') && p.check?.conclusion === 'FAILURE') || ((s.is === 'review' || s.is === 'live') && p.review?.conclusion === 'FAILURE'))
     return { label: s.label + (failed ? (at.has('сборщик') ? ': красные, чинится' : ': красные') : '') + said, ...base, runs: act || (failed && at.has('сборщик')), red: failed }
   })
   // A builder's own step: the first undone one runs while a builder writes.
-  if (at.has('сборщик') && !steps.some(s => s.red)) { const b = steps.find(s => s.by === 'builder' && !s.done); if (b) b.runs = true }
+  if (at.has('сборщик') && !steps.some(s => s.red)) { const b = steps.find(s => s.by === 'builder' && !s.done && !s.aside); if (b) b.runs = true }
   // A running task: its first step that is not done is the one in hand, unless it is red or waits for the owner.
   if (status === 'running') {
-    const first = steps.find(s => !s.done)
+    const first = steps.find(s => !s.done && !s.aside)
     if (first && !first.red) { if (first.by === 'yuri') { first.waits = true; first.runs = false } else first.runs = true }
   }
   return { steps, proved }
@@ -137,8 +140,9 @@ export async function readPrs(run, repo, ns, fields) {
  * a merged PR read once is kept in `kept` (its facts never change) and never asked again. Same answer as readPrs, plus
  * changed: true when `kept` got a new PR for the caller to save.
  */
-export async function readPrsKept(run, repo, ns, fields, kept, size = 20) {
+export async function readPrsKept(run, repo, ns, fields, kept, size = 20, budgetMs = 12000, now = () => Date.now()) {
   const out = { got: {}, miss: {}, error: '', changed: false }
+  const until = now() + budgetMs // the pane waits 25 s for the whole run: no new read starts after this
   const ask = ns.filter(n => !kept[n])
   for (const n of ns) if (kept[n]) out.got[n] = kept[n]
   const parts = []
@@ -146,6 +150,7 @@ export async function readPrsKept(run, repo, ns, fields, kept, size = 20) {
   // One read after another: once GitHub refuses a whole read (its hourly budget is spent), the rest is not asked and carries the same reason.
   for (const part of parts) {
     if (out.error) { for (const n of part) out.miss[n] = out.error; continue }
+    if (now() > until) { for (const n of part) out.miss[n] = 'не успели прочитать, прочтём в следующий раз'; continue }
     const r = await readPrs(run, repo, part, fields)
     Object.assign(out.got, r.got); Object.assign(out.miss, r.miss)
     out.error = r.error

@@ -66,7 +66,7 @@ let joinedChanged = false
 for (const [id, ns] of joinPrs(live, openPrs)) { const all = [...new Set([...(joined[id] ?? []), ...ns])]; if (all.length !== (joined[id] ?? []).length) { joined[id] = all; joinedChanged = true } }
 const prs = numsOf(live)
 const fresh = prs.filter(n => !known.includes(n))
-if (fresh.length && gq.error) for (const n of fresh) miss[n] = gq.error // GitHub refused already: not asked again in this read
+if (fresh.length && gq.error) for (const n of fresh) gq.miss[n] = gq.error // GitHub refused already: not asked again in this read
 else if (fresh.length) { const g2 = await readPrsKept(run, C.repo, fresh, FIELDS, kept); Object.assign(gq.got, g2.got); Object.assign(gq.miss, g2.miss); gq.changed ||= g2.changed; gq.error ||= g2.error }
 try { if (gq.changed) { mkdirSync(STATE, { recursive: true }); writeFileSync(keptFile + '.tmp', JSON.stringify(kept)); renameSync(keptFile + '.tmp', keptFile) } } catch {}
 const data = gq.got, miss = gq.miss
@@ -148,7 +148,7 @@ for (const t of live) {
   for (const s of steps) if (s.unread && s.why) unreadWhy.add(s.why)
   // «Ждёт» is computed from the record: the first unproven step of a running task decides the line; a hand-written «left» is never read.
   const w = waitLine({ own, steps, by, builder: builders.get(t.id) ?? null, status: t.status, fresh: handFresh(t), open: ps.filter(p => p.state === 'OPEN' && !p.draft), asks: t.asks ?? [] })
-  const first = steps.findIndex(s => !s.done)
+  const first = steps.findIndex(s => !s.done && !s.aside)
   if (w.line && first >= 0) steps[first].label += ' — ' + w.line
   // A mark moves only while a builder transcript was written in the last 3 minutes or a gate run of its open PR runs now; else the step waits (still).
   const moving = movingOf({ builder: builders.get(t.id) ?? null, ps }) || at.has('сборщик') || at.has('фронт') // Yura 16 Dec 10:31 «глядя на меандр - все стоит»: a builder seen by its output file or a tree, or the front's dir, moves too
