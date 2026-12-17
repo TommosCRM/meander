@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
-import { stepKey, readMigrations, readVersion, readAncestor, prRef } from './steps.mjs'
+import { stepKey, readMigrations, readVersion, readAncestor, prRef, nightlyByDate } from './steps.mjs'
 import { ownSteps } from './record.mjs'
 import { closeAsks, markAsksDone } from './asks.mjs'
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
@@ -26,8 +26,14 @@ try {
   const open = live.flatMap(t => ownSteps(t, joined[t.id], new Set(), Date.now(), C.repo)).filter(s => !sticky.has(stepKey(s)))
   const versions = [...new Set(open.map(s => s.migration).filter(Boolean))].sort()
   const needLive = open.some(s => s.pr && s.is === 'live')
-  const next = { at: Date.now(), migrations: { ...(old.migrations ?? {}) }, deployed: old.deployed ?? null, anc: { ...(old.anc ?? {}) } }
+  const next = { at: Date.now(), migrations: { ...(old.migrations ?? {}) }, deployed: old.deployed ?? null, anc: { ...(old.anc ?? {}) }, ...(old.nightly ? { nightly: old.nightly } : {}) }
   const jobs = []
+  // The nightly runs by their date (REST: its own rate bucket). A failed read keeps what was read before; with nothing read, a step that waits for a night stays unread.
+  if (open.some(s => s.nightly)) jobs.push((async () => {
+    const out = await run('gh', ['run', 'list', '--repo', C.repo, '--workflow', C.nightlyWorkflow ?? 'nightly.yml', '--limit', '20', '--json', 'createdAt,status,conclusion'])
+    let runs = null; try { runs = JSON.parse(out) } catch {}
+    if (Array.isArray(runs)) next.nightly = nightlyByDate(runs, C.timeZone ?? 'Europe/London')
+  })())
   if (versions.length) jobs.push((async () => {
     const todo = versions.filter(v => next.migrations[v] !== true)
     if (!todo.length) return

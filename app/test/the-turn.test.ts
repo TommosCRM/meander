@@ -20,7 +20,9 @@ describe("one reader of the rule", () => {
     expect(cores).toContain("from './the-turn.mjs'");
     expect(hook).toContain('"the-turn.mjs"');
     for (const own of ["waitsOnOthers", "Math.min(2", "turnOf("]) expect(cores).not.toContain(own);
-    expect(cores).toContain("x.t.id !== read.first");
+    // 17 Dec 13:45: the first task of the turn was never paused, so a lower task ran on while the third stood. The lowest stands first (the-pause.mjs).
+    expect(cores).not.toContain("x.t.id !== read.first");
+    expect(cores).toContain("pickToPause(");
     for (const own of ["def waits_for_yura", "def the_tasks_that_may_work"]) expect(hook).not.toContain(own);
   });
 });

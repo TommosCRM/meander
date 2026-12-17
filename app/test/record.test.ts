@@ -45,8 +45,8 @@ test("a pr step waits for the gates and says their states", () => {
 test("a migration step, Yuri's step and the front's step", () => {
   expect(run([{ label: "m", migration: "20261215090000" }], []).line).toBe("Ждёт: миграция 20261215090000");
   expect(run([{ label: "ответить", by: "yuri" }], []).line).toBe("Ждёт: Юрий (ответить)");
-  expect(run([{ label: "макет", by: "front" }], []).line).toBe("Фронт: макет");
-  expect(run([{ label: "Фронт: макет", by: "front" }], []).line).toBe("Фронт: макет");
+  // 17 Dec: the front's step is read from the record (its builder), never from the lead's hand words; with no worker it says why.
+  expect(run([{ label: "макет", by: "front" }], []).line).toContain("Никто не работает");
 });
 test("the first UNPROVEN step decides, and only a running task has a line", () => {
   expect(run([{ label: "a", by: "yuri", done: true }, { label: "m", migration: "20261215090000" }], []).line).toBe("Ждёт: миграция 20261215090000");
@@ -75,7 +75,7 @@ test("a transcript written in the last 3 minutes means «Сборщик рабо
   const got = scanBuilders({ list: () => Object.keys(files), mtime: (p: string) => files[p].m, head: (p: string) => files[p].head }, now, ["meander-real-time", "other"]);
   expect([...got.keys()]).toEqual(["meander-real-time"]);
   expect(run([{ label: "build", by: "builder" }], [], got.get("meander-real-time")).line).toBe("Сборщик работает с 18:02");
-  expect(run([{ label: "build", by: "builder" }], [], null).line).toBe(null);
+  expect(run([{ label: "build", by: "builder" }], [], null).line).toContain("Никто не работает");
 });
 
 // 4. A task whose every step is proven becomes done.
@@ -139,10 +139,11 @@ test("markReopened sets running, clears doneAt, puts the line first in the note 
 });
 test("a task is done again only when its PRs are merged and no builder works it", () => {
   const open = { n: 1, state: "OPEN" }, merged = { n: 2, state: "MERGED" };
-  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [merged] })).toBe(true);
-  expect(R.mayClose({ steps: [{ done: true }], builder: 5, ps: [merged] })).toBe(false);
-  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [open] })).toBe(false);
-  expect(R.mayClose({ steps: [{ done: true }, { done: false }], builder: null, ps: [] })).toBe(false);
+  const status = "running";
+  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [merged], status })).toBe(true);
+  expect(R.mayClose({ steps: [{ done: true }], builder: 5, ps: [merged], status })).toBe(false);
+  expect(R.mayClose({ steps: [{ done: true }], builder: null, ps: [open], status })).toBe(false);
+  expect(R.mayClose({ steps: [{ done: true }, { done: false }], builder: null, ps: [], status })).toBe(false);
 });
 test("a finished builder (last line end_turn) is no builder at once; one with no end is one for 3 minutes", () => {
   const now = Date.parse("2026-12-15T18:10:00Z");
@@ -170,7 +171,8 @@ test("with no fresh hand line the line is computed from the builder, the open PR
   expect(go({ asks: ["q"], open: [p] }).line).toBe("Ждёт: гейты по #9 (проверка: прошла, ревью: идёт)");
   expect(go({ open: [{ ...p, review: { status: "COMPLETED", conclusion: "SUCCESS" } }] }).line).toBe("Ждёт: слияние #9");
   expect(go({ open: [p], builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");
-  expect(go({ fresh: true }).line).toBe("Фронт: макет");
+  // The front's step says who works it from the record (17 Dec), not from a fresh hand line.
+  expect(go({ steps: [{ done: false, worker: { live: { since: Date.parse("2026-12-15T18:05:00Z") } } }] }).line).toBe("Фронт работает с 18:05");
   expect(waitLine({ own: [{ label: "x", done: true }], steps: [{ done: true }], by: new Map(), status: "running", builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");
 });
 

@@ -31,7 +31,7 @@ if (a[0] === "api" && /pulls\\?state=open/.test(a[1]) && process.env.FAKE_GH_OPE
 process.stdout.write("[]");
 `;
 
-function aPlan(tasks: object[], env: Record<string, string> = {}) {
+function aPlan(tasks: object[], env: Record<string, string> = {}, stateFiles: Record<string, object> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "plan-live-"));
   const plan = join(dir, "plan"), state = join(dir, "state"), bin = join(dir, "bin"), agents = join(dir, "agents");
   for (const d of [plan, state, bin, agents, join(dir, "sess", "tasks")]) mkdirSync(d, { recursive: true });
@@ -39,6 +39,7 @@ function aPlan(tasks: object[], env: Record<string, string> = {}) {
   writeFileSync(join(plan, "yuri.json"), JSON.stringify({ approved: tasks.map((t: any) => t.id) }));
   // A fresh cache: the slow reads are not started (they would ask production).
   writeFileSync(join(state, "cache.json"), JSON.stringify({ at: Date.now() + 600000, migrations: {}, anc: {} }));
+  for (const [f, v] of Object.entries(stateFiles)) writeFileSync(join(state, f), JSON.stringify(v));
   writeFileSync(join(bin, "gh"), FAKE_GH);
   chmodSync(join(bin, "gh"), 0o755);
   const cfg = join(dir, "config.json");
@@ -130,4 +131,21 @@ test("a refused read with a newly joined PR still answers, and asks GitHub no mo
 test("a task whose only open line is a PR of another repo is closed by the record", () => {
   const { tasksNow } = aPlan([TASKS[1]]);
   expect(tasksNow().find((t) => t.id === "b").status).toBe("done");
+});
+
+// 17 Dec 13:51: «products-live-search» (status «new», no step) was closed in 45 s by a PR the record had joined to it the day before;
+// the-night-is-green carried the PRs of earlier nights. A run's proof is only what merged in that run, and only a running task closes.
+test("a task that is not running never closes, and a PR merged before the task's run proves nothing in it", () => {
+  const tasks = [{ id: "p", status: "new", steps: [] }, { id: "n", status: "running", steps: [{ label: "Ночь 18 дек прошла", nightly: "2026-12-18" }] }];
+  const { out, tasksNow } = aPlan(tasks, {}, { "joined.json": { p: [3711], n: [3672] } });
+  expect(tasksNow().find((t) => t.id === "p").status).toBe("new");
+  expect(out.tasks.p.prs).toEqual([]);
+  expect(tasksNow().find((t) => t.id === "n").status).toBe("running");
+  expect((out.tasks.n.steps as any[]).some((s) => s.label.includes("#3672"))).toBe(false);
+  expect(out.tasks.n.prs).toEqual([]);
+});
+
+test("a running task whose steps are proven is not closed while a question to Yura is open", () => {
+  const { tasksNow } = aPlan([{ ...TASKS[0], asks: ["Какой цвет?"] }]);
+  expect(tasksNow()[0].status).toBe("running");
 });

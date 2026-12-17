@@ -24,8 +24,8 @@ None of these files is in this repository.
 |---|---|---|
 | `app/` | The phone app (a PWA): the same sections, rows and buttons as the pane, live by Server-Sent Events; sign-in by passkey (Face ID); Web Push. Bun only, no framework. | A long-running server behind an HTTPS proxy, for example a systemd user service. Tommos runs it at https://meander.tommos.ai |
 | `pane/` | The pane «План Tommos» beside the chat of a Claude Code session (a mod). Its constants at the top are placeholders: set them for your machine. | Loaded by Claude Code as a mod |
-| `daemon/` | `plan-live.mjs`: what runs now (GitHub checks and reviews, deploys, the builders' activity), printed as JSON. `the-cores.mjs`: the CPU guard; it writes `cores.json` and pauses the heavy processes of the lowest task (a frozen cgroup) when the CPU is too busy. | `plan-live.mjs` is run by the app every 10 s and by the pane; `the-cores.mjs` runs on its own: `node daemon/the-cores.mjs` |
-| `check/` | `the-plan-matches-the-record.js`: prints every place where the plan disagrees with GitHub. `plan-on-merge.js <pr>`: updates the plan when a pull request is merged and deployed. | Run by the lead session: `node check/the-plan-matches-the-record.js` |
+| `daemon/` | `plan-live.mjs`: what runs now (GitHub checks and reviews, deploys, the builders' activity), printed as JSON; it also writes `stateDir/where.json` (the PRs, the open PRs' branches and the worktrees of the live builders' briefs, by task). `the-cores.mjs`: the CPU guard; it writes `cores.json` and pauses the heavy processes of the lowest task (a frozen cgroup) when the CPU is too busy; whose a process is and what is paused first is `the-pause.mjs`. | `plan-live.mjs` is run by the app every 10 s and by the pane; `the-cores.mjs` runs on its own: `node daemon/the-cores.mjs` |
+| `check/` | `the-plan-matches-the-record.js`: prints every place where the plan disagrees with the record. `plan-on-merge.js <pr>`: writes «#N на бою» when a pull request is merged and deployed (never «done»). `the-meander-rules.mjs`: the rules of Meander from the lead's memory, at most 40 lines, for the lead's SessionStart(compact) hook. | Run by the lead session: `node check/the-plan-matches-the-record.js` |
 
 ## The settings
 
@@ -46,7 +46,11 @@ A step in `tasks.json` carries at most one condition; `plan-live.mjs` reads the 
 | `{"pr": 12, "is": "live"}` | merged AND its merge commit is an ancestor of the commit `versionUrl` serves (GitHub compare) |
 | `{"migration": "20261215090000"}` | a row in `supabase_migrations.schema_migrations` (one read by `sqlRead` for all) |
 | `{"mail": {"from": "wintermute", "since": "2026-12-15T10:00:00Z", "to": "lead"}}` | a file in `mailDir/<to>/{new,done}` named for, or starting with, that sender and newer than `since` |
+| `{"nightly": "2026-12-18"}` | the run of the nightly workflow (`nightlyWorkflow`, default `nightly.yml`) of that date in the config's time zone concluded «success»; a failed one is red, one not run yet waits («Ждёт: ночной прогон …») |
 | `{"by": "yuri"}` | only when `"done": true` is set by hand; shown as «…» (waiting), never ▶ |
+| `{"by": "builder"\|"front"\|"<peer>"}` | a worker's step. It runs while its worker is seen: a builder of any session (`by: builder`), a builder of the front's session or a write in the task's `dirs` (`by: front`), an open PR of the task (a peer session, `by: toyto`). With none it waits with its reason («Никто не работает: …»), never «?». Done when the worker stopped and a PR of the task has a commit after the worker began (a peer: every PR it worked is merged). |
+
+`{"by": "lead"}` and a step with no condition are «unproven» («?»): the lead writes no such step.
 
 In a `running` task the first step that is not done is ▶ (unless red ✗ or waiting). A step with no condition and no
 `done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses; such a step stands out of the count (the bar says «N/M · K не прочитано»), and the pane's red line names what was not read and why (GitHub's refusal, a PR GitHub does not know, a migration). A step marked `done` by hand with no condition says «отмечен рукой, без доказательства», is not counted as done, and the bar says «· K рукой»; `check/the-plan-matches-the-record.js` names each. A `pr` (in `prs`, a step, or joined) is checked first: `12`, `"#12"`, `"repo#12"` or `"owner/repo#12"` of this repo is read; a PR of another repo or a word is its own line, never put in a query. Only the PRs of tasks not done are read, in reads of at most 20; a merged PR is read once and kept (`stateDir/merged-prs.json`), and `steps-refresh.mjs` takes its merge commit from there. The transcripts of builders are read in every session folder of the repo (the lead's, `front/`'s, the worktrees'). A step the record proved stays
@@ -55,7 +59,10 @@ done (`stateDir/proven.json`). Reads are kept 20 s (`stateDir/cache.json`).
 ## The record reopens, the line is computed
 
 - A `done` task with `doneAt` is reopened by the daemon (status `running`, `doneAt` cleared, the note starts «открыта снова: сборщик HH:MM» or «открыта снова: PR #N») when a builder transcript naming it (`task: <id>`) began after `doneAt` (or went on writing 3 min past it), or a PR with the line `Task: <id>` was opened after `doneAt`. It is done again only when every step is proven, no PR of it is open and no builder works it. Candidates: approved tasks, `doneAt` younger than 72 h.
-- A builder whose transcript ends with an assistant `end_turn` is no builder at once.
+- A builder whose transcript's last spoken line is an assistant `end_turn` is no builder at once; one silent up to 30 minutes while its last spoken line is a tool call or a tool's answer is still a builder (its tests run).
+- The daemon closes only a task that is `running`, not on Hold, with every step proven, no builder, no write seen in its folders, no gate run, no open PR and no open ask. Nothing else writes `done` (`check/plan-on-merge.js` writes only «#N на бою»).
+- A run of a task begins when the daemon first sees it `running` (`stateDir/runs.json`) and ends when it is done: a PR joined to it that merged before its run began proves nothing in it and is not shown; a task that never ran has no run.
+- A task that does not work now (on Hold, `blocked`, `new`) is not judged: a step marked done by hand is drawn done, with no «рукой»; on a running task it stays a claim.
 - The line of a task is computed: the first unproven step; else a builder seen, the gates of an open PR, the `asks`. A hand-written `left` line (and a `by: front` step) is read only for 2 h after `leftAt` (else `textAt`); older, it stays in the file and is not shown.
 
 ## The plan is read from the record (daemon/record.mjs)
@@ -66,7 +73,7 @@ Four things are never written by hand; `plan-live.mjs` reads them from GitHub, t
 |---|---|
 | The PRs of a task | an open PR of the repo whose body has a line `Task: <id>` (or whose title or body names exactly one task id, or whose branch is the last part of a path in a task's `trees`) joins that task; the join is kept in `stateDir/joined.json`. It adds its gates and its deploy as steps (`#N: тесты`, `#N: смысловая проверка`, `#N на бою`) unless a step already names it. |
 | «Ждёт» | for a running task, the first unproven step decides: a pr step «Ждёт: гейты по #N (проверка: …, ревью: …)», a migration «Ждёт: миграция <v>», a mail «Ждёт: письмо от …», `by: yuri` «Ждёт: Юрий (…)», `by: front` «Фронт: …». It stands after that step's label and in `line`; a hand-written `left` is never read. |
-| A builder works | a Claude Code Agent run whose first prompt line is `task: <id>` and whose transcript (`~/.claude/projects/<repo dir>/*/subagents/*.jsonl`, or a task output) was written in the last 3 minutes: «Сборщик работает с HH:MM». Only the first line and the mtime are read (`agentsDir` in the config overrides the folder). |
+| A builder works | a Claude Code Agent run whose first prompt line is `task: <id>` and whose transcript (`~/.claude/projects/<repo dir>/*/subagents/*.jsonl`, or a task output) was written in the last 3 minutes, or up to 30 while a tool call of it runs: «Сборщик работает с HH:MM»; a transcript in the front's folder (`…-front`) is the front's builder: «Фронт работает с HH:MM». The first line, the last 8 KB and the mtime are read (`agentsDir` in the config overrides the folder). |
 | Done | a task whose every step is proven gets `status: "done"` and `doneAt` from the daemon: it is the one writer of that field. |
 | The nags | `nag` is false while the task works or its line is «Ждёт: …» or «Сборщик работает»; the push «Стоит 4 ч» reads it. |
 
@@ -140,6 +147,10 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - **The turn** is the order up to and including the first task that does not pass the turn on. There is no fixed width.
 - The CPU guard freezes the heavy processes of a task below the turn, and frees them when the turn reaches it (`cores.json`
   `turn`, `first`).
+- When the cores are more than 80% busy for three minutes it pauses the lowest first: the processes of no task, then the lowest
+  task of the order up; task one never (Yura, 16 Dec 13:25). A process is a task's by its folder or its parents' (the task's
+  `trees`/`dirs`, a worktree a live builder's brief names, an open PR's branch, a folder `wt-<id>`), or by a PR a command of
+  its chain names (`merge-with-the-lock.sh 3750`). `cores.json` names each process of no task: its command and folder.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
   it only while the 1-minute load is under 70% of the cores. A refusal names the task above that is not full and tells the
   lead to split it into parallel parts or to write its `full`.

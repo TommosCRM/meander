@@ -3,7 +3,8 @@
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
 import { openAsks, askText } from './asks.mjs'
-import { prRef } from './steps.mjs'
+import { prRef, MIGRATION } from './steps.mjs'
+import { fullNow } from './the-turn.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -61,30 +62,44 @@ export function agentTasksOf(firstLine) {
   return m ? m[1].split(',').map(x => x.trim()) : []
 }
 
-/** The last bytes of a transcript: true when its last line is an assistant message that ended its turn. */
-export function endedTurn(tail) {
-  const s = String(tail).trimEnd(), line = s.slice(s.lastIndexOf('\n') + 1)
-  return /"stop_reason":"end_turn"/.test(line)
-}
+/** The last line of a transcript that speaks (a model's answer or a tool's result); the lines of bookkeeping after it are skipped. */
+const lastSpoken = tail => String(tail).trimEnd().split('\n').reverse().find(l => /"stop_reason":|"tool_use_id":/.test(l)) ?? ''
+/** The last bytes of a transcript: true when its last spoken line is an assistant message that ended its turn. */
+export function endedTurn(tail) { return /"stop_reason":"end_turn"/.test(lastSpoken(tail)) }
 
 /** fs: {list(): all transcript paths, mtime(p), head(p): the first line}. Returns Map taskId to the ms a builder began, for transcripts written in the last 3 minutes. */
 /** The transcript folders of a repo: Claude Code names a folder for the session's cwd, so a session in a subfolder (front/) or a worktree beside it (the-crm-wt-…) has its own. */
 export const projectDirsOf = (names, base) => names.filter(d => d === base || d.startsWith(base + '-'))
 
-export function scanBuilders(fs, now, ids, windowMs = 180000) {
+export const BUSY_MS = 30 * 60000
+/**
+ * The live builders, by task: Map id to {from, kinds: Set of kindOf(path)} (kindOf: the session the transcript belongs to, «builder» or «front»).
+ * A transcript written in the last windowMs whose turn did not end is a builder; so is one silent up to BUSY_MS while its last
+ * spoken line is a tool call or a tool's answer: a builder is silent in its transcript while its tests or its build run
+ * (17 Dec 11:33–11:42: three tasks closed while their builders ran tests).
+ */
+export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS, kindOf = () => 'builder', briefOf = null } = {}) {
   const out = new Map()
   for (const p of fs.list()) {
     let m; try { m = fs.mtime(p) } catch { continue }
-    if (!(now - m <= windowMs)) continue
+    if (!(now - m <= Math.max(windowMs, fs.tail ? busyMs : 0))) continue
     let first; try { first = fs.head(p) } catch { continue }
     const named = agentTasksOf(first).filter(id => ids.includes(id))
     if (!named.length) continue
-    // A builder that ended its turn (its last line is an assistant message with stop_reason end_turn) is no builder, at once.
-    if (fs.tail) { let tl; try { tl = fs.tail(p) } catch { tl = null } if (tl != null && endedTurn(tl)) continue }
+    let tl = null
+    if (fs.tail) { try { tl = fs.tail(p) } catch { tl = null } }
+    // A builder that ended its turn (its last spoken line is an assistant message with stop_reason end_turn) is no builder, at once.
+    if (tl != null && endedTurn(tl)) continue
+    if (now - m > windowMs && !(tl != null && /"stop_reason":"tool_use"|"tool_use_id":/.test(lastSpoken(tl)))) continue
     let from = m; try { const ts = Date.parse(JSON.parse(first).timestamp); if (ts) from = ts } catch {}
-    for (const id of named) out.set(id, Math.min(out.get(id) ?? Infinity, from))
+    const dirs = briefOf ? briefOf(first) : []
+    for (const id of named) { const o = out.get(id) ?? { from: Infinity, kinds: new Set(), dirs: new Set() }; o.from = Math.min(o.from, from); o.kinds.add(kindOf(p)); for (const d of dirs) o.dirs.add(d); out.set(id, o) }
   }
   return out
+}
+/** Map taskId to the ms a builder began (any session's). */
+export function scanBuilders(fs, now, ids, windowMs = 180000) {
+  return new Map([...scanWorkers(fs, now, ids, { windowMs })].map(([id, o]) => [id, o.from]))
 }
 
 // ---- 2. «Ждёт» is computed ----
@@ -118,8 +133,13 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
   }
   if (s.migration) return { line: 'Ждёт: миграция ' + s.migration, kind: 'wait' }
   if (s.mail) return { line: 'Ждёт: письмо от ' + s.mail.from, kind: 'wait' }
+  if (s.nightly) return { line: 'Ждёт: ночной прогон ' + s.nightly, kind: 'wait' }
   if (s.by === 'yuri') return { line: 'Ждёт: Юрий (' + s.label + ')', kind: 'wait' }
-  if (s.by === 'front' && fresh) return { line: 'Фронт: ' + s.label.replace(/^Фронт:\s*/i, ''), kind: 'front' }
+  // A worker's step: the record says who works it, or why nobody does (never «?»).
+  const w = steps[i].worker
+  if (w?.live?.since != null) return s.by === 'front' ? { line: 'Фронт работает с ' + hm(w.live.since), kind: 'front' } : { line: 'Сборщик работает с ' + hm(w.live.since), kind: 'builder' }
+  if (w?.live?.pr != null) return { line: 'Ждёт: ' + s.by + ' (PR #' + w.live.pr + ')', kind: 'wait' }
+  if (w?.why) return working ? { line: working, kind: 'builder' } : { line: w.why, kind: 'wait' }
   return computedLine({ builder, open, asks })
 }
 
@@ -135,12 +155,42 @@ export function stillMarks(steps, moving, kind) {
 }
 
 // ---- 5. The nags read the computed state ----
-export const holdsNag = line => /^(Ждёт:|Сборщик работает)/.test(line ?? '')
+export const holdsNag = line => /^(Ждёт:|Сборщик работает|Фронт работает)/.test(line ?? '')
+/** The plan check's «somebody works it»: the record sees a builder, a gate run or the front, or the line says who works or what is waited for. */
+export const workedNow = lt => !!lt && (lt.working === true || lt.nag === false || /^(Сборщик работает|Фронт работает)/.test(lt.line ?? ''))
 
 // ---- 4. A task whose every step is proven is done ----
 export const allProven = steps => steps.some(s => !s.aside) && steps.every(s => s.done || s.aside)
-/** Done: every step proven, no builder works it, and no PR of it is open. ps: [{state}]. */
-export const mayClose = ({ steps, builder, ps }) => allProven(steps) && builder == null && !(ps ?? []).some(p => p.state === 'OPEN')
+/** Done: a running task not on Hold, every step proven, no builder or other work seen on it, no PR of it open, no question to Yura open.
+ *  ps: [{state}]. The daemon closes nothing else: a new or blocked task is never closed by it (17 Dec 13:51, products-live-search). */
+export const mayClose = ({ steps, builder, ps, status, working = false, paused = false, asks = [] }) =>
+  status === 'running' && !paused && !working && allProven(steps) && builder == null && !(ps ?? []).some(p => p.state === 'OPEN') && !openAsks(asks).length
+
+// ---- A run of a task: what was merged before it began is no proof of it ----
+/** runs: {id: ms} the moment the daemon first saw each task running; a done task's run ends (its entry goes). */
+export function runSince(runs, tasks, now) {
+  const next = { ...(runs ?? {}) }; let changed = false
+  for (const t of tasks) {
+    if (t.status === 'running' && !(t.id in next)) { next[t.id] = now; changed = true }
+    if (t.status === 'done' && t.id in next) { delete next[t.id]; changed = true }
+  }
+  return { runs: next, changed }
+}
+/** The PRs the record joined to a task that belong to this run: a PR merged before the run began is left out (the-night-is-green
+ *  carried the PRs of earlier nights; products-live-search was closed by a PR merged the day before). of(n): {merged, mergedAt}|null. */
+export const currentJoined = (ns, of, since) => (ns ?? []).filter(n => { const p = of(n); return !(p?.merged && !(Date.parse(p.mergedAt ?? '') >= since)) })
+
+// ---- The plan check reads the record of a hold ----
+/** Why the lead holds the merge of PR n, from the record: a merge job armed for it (procs: command lines of this box), an open
+ *  migration step of its task (liveSteps: the daemon's steps of that task, in the order of task.steps), or a fresh «full» that names it. null: none. */
+export function heldWhy({ n, task, liveSteps = [], procs = [], now = Date.now() }) {
+  const job = procs.find(c => new RegExp('(merge-with-the-lock\\.sh|scripts/merge|arm-[\\w-]*)\\s*#?' + n + '\\b|arm-' + n + '\\b').test(c))
+  if (job) return 'armed: ' + job.trim().split(/\s+/).find(w => /merge|arm/.test(w))?.split('/').pop()
+  const mig = (task?.steps ?? []).find((s, i) => s.migration && MIGRATION.test(String(s.migration)) && !liveSteps[i]?.done)
+  if (mig) return 'its migration ' + mig.migration + ' is not applied'
+  if (task?.full && fullNow(task, now) && new RegExp('#' + n + '\\b').test(task.full.why)) return task.full.why
+  return null
+}
 
 // ---- 6. The record reopens a task that went on after its doneAt ----
 /** fs: {list(), mtime(p), head(p)}. The builders (any age, written after since) as [{id, start, mtime}]; head may be cached by the caller. */
