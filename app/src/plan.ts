@@ -4,7 +4,7 @@
  */
 
 export type Status = "new" | "running" | "blocked" | "done";
-export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean };
+export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean; unread?: boolean; hand?: boolean };
 export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[] };
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
@@ -21,7 +21,13 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === "object"
 
 export function stepsOf(v: unknown): Step[] {
   if (!Array.isArray(v)) return [];
-  return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true })).filter((s) => s.label !== "");
+  return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true, unread: rec(s).unread === true, hand: rec(s).hand === true })).filter((s) => s.label !== "");
+}
+
+/** The count of a task's bar: done of the steps the record could read; the steps not read and those marked done by hand with no proof stand apart, in words. */
+export function barOf(steps: Step[]): string {
+  const unread = steps.filter((s) => s.unread).length, hand = steps.filter((s) => s.hand).length;
+  return steps.filter((s) => s.done).length + "/" + (steps.length - unread) + (unread ? " · " + unread + " не прочитано" : "") + (hand ? " · " + hand + " рукой" : "");
 }
 
 export function tasksOf(text: string): Task[] {
@@ -52,7 +58,7 @@ export function liveOf(text: string): Live {
   const tasks: Record<string, LiveTask> = {};
   for (const [id, t] of Object.entries(rec(r.tasks))) tasks[id] = { working: rec(t).working === true, now: actsOf(rec(t).now), waits: actsOf(rec(t).waits), steps: stepsOf(rec(t).steps), line: aText(rec(t).line), nag: rec(t).nag !== false };
   const box = boxOf(r.box);
-  return { at: aText(r.at), error: r.ok === false ? "GitHub не ответил" : "", tasks, ...(box ? { box } : {}) };
+  return { at: aText(r.at), error: r.ok === false ? aText(r.error) || "GitHub не ответил" : "", tasks, ...(box ? { box } : {}) };
 }
 
 /** «Отказ» shows only on a task that waits for approval: not approved, not done, not refused. */

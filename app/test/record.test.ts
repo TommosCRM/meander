@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 // @ts-expect-error plain module
-import { joinPrs, ownSteps, agentTaskOf, scanBuilders, waitLine, holdsNag, markDone } from "../../daemon/record.mjs";
+import { joinPrs, ownSteps, agentTaskOf, scanBuilders, waitLine, holdsNag, markDone, projectDirsOf } from "../../daemon/record.mjs";
 // @ts-expect-error plain module
 import { proveSteps } from "../../daemon/steps.mjs";
 import { ThePushRule, STILL_FOR_MS } from "../src/push-rule";
@@ -206,4 +206,18 @@ test("a step counts as done only when the record proves it; a hand «done» stay
   const by = new Map([[3, { n: 3, merged: true, live: true, draft: false, check: null, review: null }]]);
   const { steps } = proveSteps({ own, by, ctx, sticky: new Set(), at: new Set(), status: "running" });
   expect(steps.map((s: any) => [s.done, !!s.unproven, !!s.hand])).toEqual([[false, true, true], [true, false, false], [true, false, false]]);
+});
+
+test("ownSteps: a task's PR of another repo is its own line; a word is not made a «#… на бою» step", () => {
+  const withSteps = ownSteps({ id: "a", steps: [{ label: "x", done: true }], prs: [5, "tommos-site#389"] }, [], new Set(), Date.now(), "TommosCRM/tommos");
+  expect(withSteps.map((s: any) => [s.label, s.pr ?? null])).toEqual([["x", null], ["tommos-site#389", "tommos-site#389"]]);
+  const noSteps = ownSteps({ id: "a", prs: [5, "junk"] }, [], new Set(), Date.now(), "TommosCRM/tommos");
+  expect(noSteps.map((s: any) => s.label)).toEqual(["#5 на бою", "junk"]);
+  // A step that names its PR as «#5» counts as naming 5: the joined PR adds no second set.
+  expect(ownSteps({ id: "a", steps: [{ label: "x", pr: "#5", is: "live" }] }, [5], new Set(), Date.now(), "TommosCRM/tommos").length).toBe(1);
+});
+
+test("projectDirsOf: the front's session (front/) and the worktrees beside the repo are read too, no other project", () => {
+  const names = ["-home-claude-projects-the-crm", "-home-claude-projects-the-crm-front", "-home-claude-projects-the-crm-wt-fixer", "-home-claude-projects-meander", "-home-claude-projects-the-crmx"];
+  expect(projectDirsOf(names, "-home-claude-projects-the-crm")).toEqual(["-home-claude-projects-the-crm", "-home-claude-projects-the-crm-front", "-home-claude-projects-the-crm-wt-fixer"]);
 });

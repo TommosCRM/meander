@@ -3,6 +3,7 @@
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
 import { openAsks, askText } from './asks.mjs'
+import { prRef } from './steps.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -31,11 +32,15 @@ export const HAND_MS = 2 * 3600e3
 export const handFresh = (t, now = Date.now()) => { const at = Date.parse(t.leftAt ?? t.textAt ?? ''); return Number.isFinite(at) && now - at < HAND_MS }
 
 /** The steps a task is proven by: its own, or the default of its PRs and «left»; plus the gates and the deploy of each joined PR no step names. */
-export function ownSteps(t, joined, closed, now = Date.now()) {
+export function ownSteps(t, joined, closed, now = Date.now(), repo = '') {
   // A hand-written «left» is read only while it is young (HAND_MS); an older one stays in the file and is not shown as true.
   const left = handFresh(t, now) ? (t.left ?? []) : []
-  const base = (t.steps ?? []).length ? [...t.steps] : [...(t.prs ?? []).map(n => ({ label: '#' + n + ' на бою', pr: n, is: 'live' })), ...left.map(l => ({ label: l, by: 'builder' }))]
-  const named = new Set(base.filter(s => s.pr).map(s => s.pr))
+  // A «prs» entry that is no PR of this repo is never made a step that waits for it: it stands as its own line, which the pane shows as not read.
+  const refs = (t.prs ?? []).map(x => [x, prRef(x, repo)])
+  const others = refs.filter(([, r]) => !r.n).map(([x]) => ({ label: String(x), pr: x }))
+  const base = (t.steps ?? []).length ? [...t.steps] : [...refs.filter(([, r]) => r.n).map(([, r]) => ({ label: '#' + r.n + ' на бою', pr: r.n, is: 'live' })), ...left.map(l => ({ label: l, by: 'builder' }))]
+  const named = new Set(base.filter(s => s.pr).map(s => prRef(s.pr, repo).n ?? s.pr))
+  for (const o of others) if (!base.some(s => s.pr === o.pr)) base.push(o)
   for (const n of joined ?? []) {
     if (named.has(n) || closed.has(n)) continue
     base.push({ label: '#' + n + ': тесты', pr: n, is: 'check' }, { label: '#' + n + ': смысловая проверка', pr: n, is: 'review' }, { label: '#' + n + ' на бою', pr: n, is: 'live' })
@@ -63,6 +68,9 @@ export function endedTurn(tail) {
 }
 
 /** fs: {list(): all transcript paths, mtime(p), head(p): the first line}. Returns Map taskId to the ms a builder began, for transcripts written in the last 3 minutes. */
+/** The transcript folders of a repo: Claude Code names a folder for the session's cwd, so a session in a subfolder (front/) or a worktree beside it (the-crm-wt-…) has its own. */
+export const projectDirsOf = (names, base) => names.filter(d => d === base || d.startsWith(base + '-'))
+
 export function scanBuilders(fs, now, ids, windowMs = 180000) {
   const out = new Map()
   for (const p of fs.list()) {

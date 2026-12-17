@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
-import { stepKey, readMigrations, readVersion, readAncestor } from './steps.mjs'
+import { stepKey, readMigrations, readVersion, readAncestor, prRef } from './steps.mjs'
 import { ownSteps } from './record.mjs'
 import { closeAsks, markAsksDone } from './asks.mjs'
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
@@ -21,12 +21,12 @@ try {
   const old = readJson(cacheFile, {})
   const live = tasks.filter(t => approved.includes(t.id) && t.status !== 'done')
   const joined = readJson(joinPath(STATE, 'joined.json'), {})
-  const prs = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? [])]))]
-  const open = live.flatMap(t => ownSteps(t, joined[t.id], new Set())).filter(s => !sticky.has(stepKey(s)))
+  // Only numbers of this repo reach the query (prRef): one wrong entry never breaks the read of the others.
+  const prs = [...new Set(live.flatMap(t => [...(t.prs ?? []), ...(joined[t.id] ?? []), ...(t.steps ?? []).map(s => s.pr).filter(x => x != null)]).map(x => prRef(x, C.repo).n).filter(Boolean))]
+  const open = live.flatMap(t => ownSteps(t, joined[t.id], new Set(), Date.now(), C.repo)).filter(s => !sticky.has(stepKey(s)))
   const versions = [...new Set(open.map(s => s.migration).filter(Boolean))].sort()
   const needLive = open.some(s => s.pr && s.is === 'live')
   const next = { at: Date.now(), migrations: { ...(old.migrations ?? {}) }, deployed: old.deployed ?? null, anc: { ...(old.anc ?? {}) } }
-  const [owner, name] = C.repo.split('/')
   const jobs = []
   if (versions.length) jobs.push((async () => {
     const todo = versions.filter(v => next.migrations[v] !== true)
@@ -35,14 +35,12 @@ try {
     if (got) for (const v of todo) next.migrations[v] = got.has(v)
   })())
   if (needLive && prs.length) jobs.push((async () => {
-    const [deployed, gq] = await Promise.all([
-      readVersion(fetch, C.versionUrl ?? 'https://app.tommos.ai/api/version'),
-      run('gh', ['api', 'graphql', '-f', 'query=query{repository(owner:"' + owner + '",name:"' + name + '"){' + prs.map(n => 'p' + n + ':pullRequest(number:' + n + '){mergedAt mergeCommit{oid}}').join(' ') + '}}']),
-    ])
+    const deployed = await readVersion(fetch, C.versionUrl ?? 'https://app.tommos.ai/api/version')
     if (deployed) next.deployed = deployed
-    if (!next.deployed || !gq) return
-    let repo = {}
-    try { repo = JSON.parse(gq).data?.repository ?? {} } catch {}
+    if (!next.deployed) return
+    // The merge commits come from the merged PRs plan-live.mjs keeps (merged-prs.json): no read of GitHub here.
+    const kept = readJson(joinPath(STATE, 'merged-prs.json'), {})
+    const repo = Object.fromEntries(prs.filter(n => kept[n]).map(n => [n, kept[n]]))
     // One compare per distinct merge commit; a commit already proved an ancestor is never asked again.
     const oids = [...new Set(Object.values(repo).map(p => p?.mergeCommit?.oid).filter(Boolean))].filter(o => next.anc[o] !== true)
     let i = 0
