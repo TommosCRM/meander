@@ -1,19 +1,20 @@
 // The turn of Yura's order: ONE rule, read by the hook of Agent (check/a-builder-works-only-the-top-tasks.py, through the
-// command at the bottom) and by the CPU guard (daemon/the-cores.mjs, by import). Copy this file beside the-cores.mjs wherever
-// that one runs.
+// command at the bottom), by the CPU guard (daemon/the-cores.mjs, by import) and by the plan check. Copy this file and busy.mjs
+// beside the-cores.mjs wherever that one runs.
 //
 // Yura, 16 Dec 2026 13:25: all free cores go to task one while more cores make it faster; only the cores it cannot use go to
 // task two, and so on. 18:08: the lead «не должен мочь» start a builder past the order. 18:24: «ты должен форсировать
 // распараллеливание задач вверху. Первые две (даже одна) - это правильный выбор если параллеливание работает и дает прирост.
-// А если нет, то ниже.» No fixed limit of two.
+// А если нет, то ниже.» No fixed limit of two. 17 Dec: «busy» is counted from the record, never written by the lead.
 //
-// - The order: yuri.json «approved», minus «paused», minus done (and minus an id tasks.json does not have).
-// - A task passes the turn on when it waits for Yura (status «blocked», or its first open step is «by: yuri»), or when its
-//   «full» says it cannot use more cores now: { "why": "<the serial step or outside wait that holds it, 20+ characters>",
-//   "at": "<ISO>" }, written by the lead and valid for 30 minutes from «at».
+// - The order: yuri.json «approved», minus «paused» (Hold), minus done (and minus an id tasks.json does not have).
+// - A task passes the turn on when it waits for Yura (status «blocked», or its first open step is «by: yuri»), when the record
+//   holds it busy (busy.mjs: a live builder, a PR in check, a deploy in progress, an armed merge job, a nightly date or a mail
+//   not come, a peer named by «full» whose mail from the lead has no answer). A hand mark alone passes nothing on.
 // - The turn: the order up to and including the first task that does not pass the turn on.
 // - A builder starts only for a task in the turn; for any task but that first one, only while the 1-minute load is under 70%
 //   of the cores.
+import { busySaid, busyFileOf, readBusyRecord } from './busy.mjs'
 export const FULL_FOR_MS = 30 * 60 * 1000
 export const FULL_WHY_MIN = 20
 export const LOAD_SHARE = 0.7
@@ -24,6 +25,7 @@ export const waitsForYura = (t) => {
   return !!open && open.by === 'yuri'
 }
 
+/** A fresh hand «full» of any kind. It passes nothing on (busy.mjs peerWait reads it with its mail); the plan check reads it only for a merge held by name (record.mjs heldWhy). */
 export const fullNow = (t, now) => {
   const f = t.full
   if (!f || typeof f !== 'object') return false
@@ -34,38 +36,82 @@ export const fullNow = (t, now) => {
   return age >= -60000 && age <= FULL_FOR_MS
 }
 
-export const passesTheTurnOn = (t, now) => waitsForYura(t) || fullNow(t, now)
+// The CPU guard passes no count: it reads the record plan-live wrote (2 minutes at most; older, nobody counts as busy).
+const recordNow = (now) => { const r = readBusyRecord(busyFileOf(), now, 120000); return r.busy ?? {} }
 
-export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now() }) {
+/** What the turn counted for a task: «waits for Yura», the record's busy reasons, the peer wait, or «not busy». */
+export function countOf(t, now, busy) {
+  if (waitsForYura(t)) return { passes: true, said: 'waits for Yura' }
+  // Only the record passes the turn on; the hand «full» reaches it only through busy.mjs peerWait, shown by a mail.
+  const reasons = busy?.[t.id] ?? []
+  if (reasons.length) return { passes: true, said: busySaid(reasons) }
+  return { passes: false, said: busySaid([]) }
+}
+export const passesTheTurnOn = (t, now, busy = {}) => countOf(t, now, busy).passes
+
+export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy }) {
+  const count = busy ?? recordNow(now)
   const by = new Map(tasks.map((t) => [t.id, t]))
   const order = approved.filter((id) => by.has(id) && by.get(id).status !== 'done' && !paused.includes(id))
-  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now))
+  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now, count))
   return { order, first: at < 0 ? null : order[at], turn: at < 0 ? order : order.slice(0, at + 1) }
 }
 
 const YURA = 'Yura, 16 Dec 18:24: «ты должен форсировать распараллеливание задач вверху … А если нет, то ниже».'
 
-export function mayABuilderStart({ task, approved = [], paused = [], tasks = [], now = Date.now(), load, cores }) {
+/**
+ * busy: {id: reasons} from the record (plan-live's busy.json), or null when it could not be read (unreadWhy says why).
+ * unread: {id: why} for a task whose PRs could not be read (its count is not known unless a builder or a job is seen).
+ */
+export function mayABuilderStart({ task, approved = [], paused = [], tasks = [], now = Date.now(), load, cores, busy = {}, unread = {}, unreadWhy = '' }) {
   const t = tasks.find((x) => x.id === task)
   if (!approved.includes(task) || !t) return { ok: false, why: `Task «${task}» is not in Yura's order (yuri.json «approved» and tasks.json). An urgent task goes into the order first (at its place); then a builder.` }
-  if (paused.includes(task)) return { ok: false, why: `Task «${task}» is paused by Yura (yuri.json «paused»): no builder until he starts it.` }
+  if (paused.includes(task)) return { ok: false, why: `Task «${task}» is on Hold (yuri.json «paused»): no builder until it is started.` }
   if (t.status === 'done') return { ok: false, why: `Task «${task}» is done: no builder.` }
-  const { order, first, turn } = theTurn({ approved, paused, tasks, now })
+  const count = busy ?? {}
+  const { order, first, turn } = theTurn({ approved, paused, tasks, now, busy: count })
+  const by = new Map(tasks.map((x) => [x.id, x]))
+  const above = order.slice(0, Math.max(0, order.indexOf(task)))
+  const counted = above.map((id) => `«${id}» (${order.indexOf(id) + 1}): ${countOf(by.get(id), now, count).said}`).join('; ')
   if (!turn.includes(task)) {
-    return { ok: false, why: `Task «${task}» is number ${order.indexOf(task) + 1} in Yura's order, and task «${first}» (number ${order.indexOf(first) + 1}) above it is not full: it does not wait for Yura and has no fresh «full». ` +
-      `Split «${first}» into parallel parts and give them builders, or write its «full»: {"why": "<the serial step or outside wait that holds it>", "at": "<now, ISO>"} in tasks.json (valid 30 minutes). ${YURA}` }
+    // Fail-closed: when the task that stops the turn is not seen busy and its count could not be read, the refusal says why.
+    const why = busy == null ? unreadWhy || 'the record of busy could not be read' : unread?.[first]
+    if (why) {
+      return { ok: false, why: `Task «${task}» is number ${order.indexOf(task) + 1} in Yura's order, and whether «${first}» (number ${order.indexOf(first) + 1}) above it is busy could not be counted: ${why}. No builder below it until the record is read (node daemon/plan-live.mjs writes it). Counted: ${counted}.` }
+    }
+    return { ok: false, why: `Task «${task}» is number ${order.indexOf(task) + 1} in Yura's order, and task «${first}» (number ${order.indexOf(first) + 1}) above it does not pass the turn on. Counted: ${counted}. ` +
+      `Split «${first}» into parallel parts and give them builders. A hand «full» passes nothing on by itself; a wait for a peer session counts only while the lead's mail to it has no answer: {"why": "<20+ characters>", "peer": "<the session>"}. ${YURA}` }
   }
   if (task !== first && !(load < LOAD_SHARE * cores)) {
-    return { ok: false, why: `Task «${task}» passes the turn on (it waits for Yura or is full), and the 1-minute load is ${Number(load).toFixed(1)} on ${cores} cores, not under 70% (${(LOAD_SHARE * cores).toFixed(1)}): ` +
+    return { ok: false, why: `Task «${task}» passes the turn on (${countOf(t, now, count).said}), and the 1-minute load is ${Number(load).toFixed(1)} on ${cores} cores, not under 70% (${(LOAD_SHARE * cores).toFixed(1)}): ` +
       `a builder for it starts only while the cores are free${first ? `; the first task that works is «${first}»` : ''}.` }
   }
   return { ok: true }
 }
 
-// The command the hook runs: the plan on stdin as JSON {task, approved, paused, tasks, now?, load, cores}; prints {ok, why?}.
+// The command the hook runs: the plan on stdin as JSON {task, approved, paused, tasks, now?, load, cores, busy?}; prints {ok, why?}.
+// With no «busy» it reads the record plan-live wrote (MEANDER_BUSY, else stateDir/busy.json of the config). A record older than
+// 45 s is renewed once by MEANDER_REFRESH (a shell command; default: node plan-live.mjs beside this file); still old, it is unread.
 if (import.meta.url === `file://${process.argv[1]}`) {
+  const { spawnSync } = await import('node:child_process')
   let input = ''
   process.stdin.setEncoding('utf8')
   process.stdin.on('data', (c) => { input += c })
-  process.stdin.on('end', () => { process.stdout.write(JSON.stringify(mayABuilderStart(JSON.parse(input)))) })
+  process.stdin.on('end', () => {
+    const plan = JSON.parse(input)
+    if (plan.busy === undefined) {
+      const file = busyFileOf()
+      let r = readBusyRecord(file, plan.now ?? Date.now())
+      if (r.why) {
+        const cmd = process.env.MEANDER_REFRESH ?? `'${process.execPath}' '${new URL('./plan-live.mjs', import.meta.url).pathname}' > /dev/null`
+        const done = spawnSync('bash', ['-c', cmd], { timeout: 45000, stdio: 'ignore' })
+        r = readBusyRecord(file, Date.now())
+        if (r.why && done.status !== 0) r.why += ' (renewing it failed: exit ' + done.status + ')'
+      }
+      plan.busy = r.busy ?? null
+      plan.unread = r.unread ?? {}
+      plan.unreadWhy = r.why ?? ''
+    }
+    process.stdout.write(JSON.stringify(mayABuilderStart(plan)))
+  })
 }

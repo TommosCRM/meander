@@ -76,7 +76,10 @@ export const BUSY_MS = 30 * 60000
  * The live builders, by task: Map id to {from, kinds: Set of kindOf(path)} (kindOf: the session the transcript belongs to, «builder» or «front»).
  * A transcript written in the last windowMs whose turn did not end is a builder; so is one silent up to BUSY_MS while its last
  * spoken line is a tool call or a tool's answer: a builder is silent in its transcript while its tests or its build run
- * (17 Dec 11:33–11:42: three tasks closed while their builders ran tests).
+ * (17 Dec 11:33–11:42: three tasks closed while their builders ran tests). A builder its session recorded as stopped
+ * (fs.stoppedAt(p): the moment of a «completed», «killed» or «failed» notification of its task-id) is no builder from that
+ * moment, unless it wrote again after it (resumed): 17 Dec, a builder stopped by TaskStop still held its task busy 10 minutes.
+ * Each entry also names its agents (agent-<id>), for the count of busy (busy.mjs).
  */
 export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS, kindOf = () => 'builder', briefOf = null } = {}) {
   const out = new Map()
@@ -91,9 +94,11 @@ export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS,
     // A builder that ended its turn (its last spoken line is an assistant message with stop_reason end_turn) is no builder, at once.
     if (tl != null && endedTurn(tl)) continue
     if (now - m > windowMs && !(tl != null && /"stop_reason":"tool_use"|"tool_use_id":/.test(lastSpoken(tl)))) continue
+    if (fs.stoppedAt) { let s = null; try { s = fs.stoppedAt(p) } catch { s = null } if (s != null && s >= m - 2000) continue }
     let from = m; try { const ts = Date.parse(JSON.parse(first).timestamp); if (ts) from = ts } catch {}
     const dirs = briefOf ? briefOf(first) : []
-    for (const id of named) { const o = out.get(id) ?? { from: Infinity, kinds: new Set(), dirs: new Set() }; o.from = Math.min(o.from, from); o.kinds.add(kindOf(p)); for (const d of dirs) o.dirs.add(d); out.set(id, o) }
+    const agent = String(p).split('/').pop().replace(/\.(jsonl|output)$/, '')
+    for (const id of named) { const o = out.get(id) ?? { from: Infinity, kinds: new Set(), dirs: new Set(), agents: new Set() }; o.from = Math.min(o.from, from); o.kinds.add(kindOf(p)); o.agents.add(agent); for (const d of dirs) o.dirs.add(d); out.set(id, o) }
   }
   return out
 }
@@ -135,6 +140,7 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
   if (s.mail) return { line: 'Ждёт: письмо от ' + s.mail.from, kind: 'wait' }
   if (s.nightly) return { line: 'Ждёт: ночной прогон ' + s.nightly, kind: 'wait' }
   if (s.by === 'yuri') return { line: 'Ждёт: Юрий (' + s.label + ')', kind: 'wait' }
+  if (s.waits === 'outside') return { line: 'Ждёт снаружи: ' + s.label, kind: 'wait' }
   // A worker's step: the record says who works it, or why nobody does (never «?»).
   const w = steps[i].worker
   if (w?.live?.since != null) return s.by === 'front' ? { line: 'Фронт работает с ' + hm(w.live.since), kind: 'front' } : { line: 'Сборщик работает с ' + hm(w.live.since), kind: 'builder' }

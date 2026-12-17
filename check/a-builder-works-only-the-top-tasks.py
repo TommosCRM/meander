@@ -8,8 +8,11 @@ A PreToolUse hook of Agent (and Task). Every builder's brief names its task in a
 inbox/plan/tasks.json). The rule itself is daemon/the-turn.mjs, the one the CPU guard reads too; this hook reads the plan and
 the load and asks it:
   - the order is yuri.json «approved», minus «paused», minus done;
-  - a task passes the turn on when it waits for Yura (status «blocked», or its first open step is «by: yuri»), or when its
-    «full» ({"why": "<20+ characters>", "at": "<ISO>"}) is under 30 minutes old;
+  - a task passes the turn on when it waits for Yura (status «blocked», or its first open step is «by: yuri»), or when the
+    record holds it busy (daemon/busy.mjs: a live builder, a PR in check, a deploy in progress, an armed merge job, a nightly
+    date or a mail not come, a peer named by «full» whose mail from the lead has no answer). A hand mark alone passes nothing
+    on (17 Dec 18:11). The rule reads the record plan-live writes (stateDir/busy.json); a record older than 45 s is renewed
+    once by plan-live, and a count it still cannot read refuses with its reason;
   - a builder is allowed for the first task that does not pass the turn on, and for a task above it while the 1-minute load
     is under 70% of the cores; a task below it gets none. No fixed limit of two.
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
