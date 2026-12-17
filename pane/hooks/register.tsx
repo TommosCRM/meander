@@ -31,8 +31,10 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 // A step is done or not: the bar counts steps, never a guess of a share.
 function stepsOf(v: unknown): Step[] {
   if (!Array.isArray(v)) return []
-  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true })).filter(s => s.label !== '')
+  return v.map(s => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true, unread: rec(s).unread === true, hand: rec(s).hand === true })).filter(s => s.label !== '')
 }
+// The count: done of the steps the record could read; the steps not read and those marked done by hand with no proof stand apart, in words.
+const barOf = (steps: Step[]): string => { const unread = steps.filter(s => s.unread).length, hand = steps.filter(s => s.hand).length; return steps.filter(s => s.done).length + '/' + (steps.length - unread) + (unread ? ' · ' + unread + ' не прочитано' : '') + (hand ? ' · ' + hand + ' рукой' : '') }
 
 function tasksOf(text: string): Task[] {
   const all = JSON.parse(text) as unknown
@@ -60,7 +62,7 @@ function liveOf(text: string): Live {
   const box: Cores | undefined = r.box ? { at: aText(b.at), busy1: Number(b.busy1) || 0, busy3: Number(b.busy3) || 0, load: Number(b.load) || 0, cores: Number(b.cores) || 0, verdict: aText(b.verdict),
     stopped: Array.isArray(b.stopped) ? b.stopped.map(s => ({ task: aText(rec(s).task), title: aText(rec(s).title), since: aText(rec(s).since) })) : [],
     log: Array.isArray(b.log) ? b.log.map(x => ({ at: aText(rec(x).at), text: aText(rec(x).text) })) : [] } : undefined
-  return { at: aText(r.at), error: r.ok === false ? 'GitHub не ответил' : '', tasks, ...(box ? { box } : {}) }
+  return { at: aText(r.at), error: r.ok === false ? aText(r.error) || 'GitHub не ответил' : '', tasks, ...(box ? { box } : {}) }
 }
 
 /** What a held task waits for: the first «Ждёт: …» line of its «left», or nothing. */
@@ -207,7 +209,7 @@ export const register: Register = on => {
             <Text>
               {'   '}
               {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{cellOf(s)}</Text>)}
-              {' ' + steps.filter(s => s.done).length + '/' + steps.length}
+              {' ' + barOf(steps)}
             </Text>
           )}
           {open === t.id && (

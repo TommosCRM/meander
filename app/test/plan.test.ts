@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { approvalsOf, canDecline, liveOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay, whatItWaitsFor } from "../src/plan";
+import { approvalsOf, barOf, canDecline, liveOf, pressed, theDeclineMessage, sectionsOf, soonAfter, tasksOf, theFileAfter, theOrderMessage, theQuestionMessage, theRelay, whatItWaitsFor } from "../src/plan";
 
 const who = { owner: "Alex", lead: "lead" };
 const RELAY = theRelay(who);
@@ -106,4 +106,13 @@ describe("Hold: a task whose id is in «paused» stands in its own group, out of
 it("a live step carries waits and unproven as the daemon sends them", () => {
   const l = liveOf(JSON.stringify({ at: "x", ok: true, tasks: { a: { working: false, now: [], waits: [], steps: [{ label: "y", done: false, runs: false, red: false, waits: true, unproven: false }, { label: "z", done: false, unproven: true }] } } }));
   expect(l.tasks.a.steps.map((s) => [s.waits, s.unproven])).toEqual([[true, false], [false, true]]);
+});
+
+it("liveOf: the error line says what was not read; a step carries unread and hand", () => {
+  const l = liveOf(JSON.stringify({ at: "x", ok: false, error: "Не прочитано: #14 (нет такого PR)", tasks: { a: { steps: [{ label: "y: не прочитано", unread: true }, { label: "z: отмечен рукой, без доказательства", hand: true }] } } }));
+  expect(l.error).toBe("Не прочитано: #14 (нет такого PR)");
+  expect(l.tasks.a.steps.map((s) => [s.unread, s.hand])).toEqual([[true, false], [false, true]]);
+  expect(liveOf(JSON.stringify({ at: "x", ok: false, tasks: {} })).error).toBe("GitHub не ответил");
+  expect(barOf(l.tasks.a.steps)).toBe("0/1 · 1 не прочитано · 1 рукой");
+  expect(barOf([{ label: "a", done: true, runs: false, red: false }, { label: "b", done: false, runs: false, red: false }])).toBe("1/2");
 });

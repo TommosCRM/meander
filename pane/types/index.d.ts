@@ -1,4 +1,4 @@
-export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean }
+export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean; unread?: boolean; hand?: boolean }
 export type Task = { id: string; title: string; status: 'new' | 'running' | 'blocked' | 'done'; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[] }
 export type Plan = { tasks: Task[]; approved: string[]; paused: string[]; started: string[]; checked: string[]; error: string }
 export type Act = { text: string; since: string }

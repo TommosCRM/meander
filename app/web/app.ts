@@ -1,5 +1,5 @@
 // «План Tommos» on the phone: the pane's sections, rows and buttons, drawn from the look the server sends by SSE.
-import { canDecline, sectionsOf, whatItWaitsFor, type Live, type Step, type Task, type Words } from "../src/plan";
+import { barOf, canDecline, sectionsOf, whatItWaitsFor, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type View = { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] };
 let view: View | null = null, chosen = "", told = "", beat = 0, saying = "";
@@ -38,7 +38,7 @@ function draw() {
       if (waits) h += `<p class="dim">${esc(waits)}</p>`;
       h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
     }
-    if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${steps.filter((x) => x.done).length}/${steps.length}</span></div>`;
+    if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps))}</span></div>`;
     if (chosen === t.id) {
       h += '<div class="body">';
       if (t.note) h += `<p>${esc(t.note)}</p>`;

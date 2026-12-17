@@ -3,6 +3,7 @@
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
 import { openAsks, askText } from './asks.mjs'
+import { prRef } from './steps.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -31,11 +32,15 @@ export const HAND_MS = 2 * 3600e3
 export const handFresh = (t, now = Date.now()) => { const at = Date.parse(t.leftAt ?? t.textAt ?? ''); return Number.isFinite(at) && now - at < HAND_MS }
 
 /** The steps a task is proven by: its own, or the default of its PRs and «left»; plus the gates and the deploy of each joined PR no step names. */
-export function ownSteps(t, joined, closed, now = Date.now()) {
+export function ownSteps(t, joined, closed, now = Date.now(), repo = '') {
   // A hand-written «left» is read only while it is young (HAND_MS); an older one stays in the file and is not shown as true.
   const left = handFresh(t, now) ? (t.left ?? []) : []
-  const base = (t.steps ?? []).length ? [...t.steps] : [...(t.prs ?? []).map(n => ({ label: '#' + n + ' на бою', pr: n, is: 'live' })), ...left.map(l => ({ label: l, by: 'builder' }))]
-  const named = new Set(base.filter(s => s.pr).map(s => s.pr))
+  // A «prs» entry that is no PR of this repo is never made a step that waits for it: it stands as its own line, which the pane shows as not read.
+  const refs = (t.prs ?? []).map(x => [x, prRef(x, repo)])
+  const others = refs.filter(([, r]) => !r.n).map(([x]) => ({ label: String(x), pr: x }))
+  const base = (t.steps ?? []).length ? [...t.steps] : [...refs.filter(([, r]) => r.n).map(([, r]) => ({ label: '#' + r.n + ' на бою', pr: r.n, is: 'live' })), ...left.map(l => ({ label: l, by: 'builder' }))]
+  const named = new Set(base.filter(s => s.pr).map(s => prRef(s.pr, repo).n ?? s.pr))
+  for (const o of others) if (!base.some(s => s.pr === o.pr)) base.push(o)
   for (const n of joined ?? []) {
     if (named.has(n) || closed.has(n)) continue
     base.push({ label: '#' + n + ': тесты', pr: n, is: 'check' }, { label: '#' + n + ': смысловая проверка', pr: n, is: 'review' }, { label: '#' + n + ' на бою', pr: n, is: 'live' })
@@ -63,6 +68,9 @@ export function endedTurn(tail) {
 }
 
 /** fs: {list(): all transcript paths, mtime(p), head(p): the first line}. Returns Map taskId to the ms a builder began, for transcripts written in the last 3 minutes. */
+/** The transcript folders of a repo: Claude Code names a folder for the session's cwd, so a session in a subfolder (front/) or a worktree beside it (the-crm-wt-…) has its own. */
+export const projectDirsOf = (names, base) => names.filter(d => d === base || d.startsWith(base + '-'))
+
 export function scanBuilders(fs, now, ids, windowMs = 180000) {
   const out = new Map()
   for (const p of fs.list()) {
@@ -98,14 +106,15 @@ export function computedLine({ builder, open, asks }) {
 /** fresh: the hand words of the task are younger than 2 h; open: the task's open PRs; asks: its questions. */
 export function waitLine({ own, steps, by, builder, status, fresh = true, open = [], asks = [] }) {
   if (status !== 'running') return { line: null, kind: null }
-  const i = steps.findIndex(s => !s.done)
+  const i = steps.findIndex(s => !s.done && !s.aside)
   if (i < 0) return computedLine({ builder, open, asks })
-  const s = own[i], p = s.pr ? by.get(s.pr) : null
+  const s = own[i], p = s.pr ? by.get(prRef(s.pr).n ?? s.pr) : null
   const working = builder != null ? 'Сборщик работает с ' + hm(builder) : null
   if (s.pr) {
     if (steps[i].red && working) return { line: working, kind: 'builder' }
-    if (p?.merged) return { line: 'Ждёт: выкладка #' + s.pr + ' на бою', kind: 'wait' }
-    return { line: 'Ждёт: гейты по #' + s.pr + ' (проверка: ' + gate(p?.check) + ', ревью: ' + gate(p?.review) + ')', kind: 'wait' }
+    const n = prRef(s.pr).n ?? s.pr
+    if (p?.merged) return { line: 'Ждёт: выкладка #' + n + ' на бою', kind: 'wait' }
+    return { line: 'Ждёт: гейты по #' + n + ' (проверка: ' + gate(p?.check) + ', ревью: ' + gate(p?.review) + ')', kind: 'wait' }
   }
   if (s.migration) return { line: 'Ждёт: миграция ' + s.migration, kind: 'wait' }
   if (s.mail) return { line: 'Ждёт: письмо от ' + s.mail.from, kind: 'wait' }
@@ -121,7 +130,7 @@ export const movingOf = ({ builder, ps }) => builder != null || (ps ?? []).some(
 export function stillMarks(steps, moving, kind) {
   if (moving) return steps
   for (const s of steps) s.runs = false
-  if (kind === 'wait' || kind === 'front') { const first = steps.find(s => !s.done && !s.red); if (first) first.waits = true }
+  if (kind === 'wait' || kind === 'front') { const first = steps.find(s => !s.done && !s.red && !s.aside); if (first) first.waits = true }
   return steps
 }
 
@@ -129,7 +138,7 @@ export function stillMarks(steps, moving, kind) {
 export const holdsNag = line => /^(Ждёт:|Сборщик работает)/.test(line ?? '')
 
 // ---- 4. A task whose every step is proven is done ----
-export const allProven = steps => steps.length > 0 && steps.every(s => s.done)
+export const allProven = steps => steps.some(s => !s.aside) && steps.every(s => s.done || s.aside)
 /** Done: every step proven, no builder works it, and no PR of it is open. ps: [{state}]. */
 export const mayClose = ({ steps, builder, ps }) => allProven(steps) && builder == null && !(ps ?? []).some(p => p.state === 'OPEN')
 

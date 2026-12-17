@@ -49,7 +49,7 @@ A step in `tasks.json` carries at most one condition; `plan-live.mjs` reads the 
 | `{"by": "yuri"}` | only when `"done": true` is set by hand; shown as «…» (waiting), never ▶ |
 
 In a `running` task the first step that is not done is ▶ (unless red ✗ or waiting). A step with no condition and no
-`done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses. A step the record proved stays
+`done` gets `unproven: true`. A read that fails says «не прочитано» and never guesses; such a step stands out of the count (the bar says «N/M · K не прочитано»), and the pane's red line names what was not read and why (GitHub's refusal, a PR GitHub does not know, a migration). A step marked `done` by hand with no condition says «отмечен рукой, без доказательства», is not counted as done, and the bar says «· K рукой»; `check/the-plan-matches-the-record.js` names each. A `pr` (in `prs`, a step, or joined) is checked first: `12`, `"#12"`, `"repo#12"` or `"owner/repo#12"` of this repo is read; a PR of another repo or a word is its own line, never put in a query. Only the PRs of tasks not done are read, in reads of at most 20; a merged PR is read once and kept (`stateDir/merged-prs.json`), and `steps-refresh.mjs` takes its merge commit from there. The transcripts of builders are read in every session folder of the repo (the lead's, `front/`'s, the worktrees'). A step the record proved stays
 done (`stateDir/proven.json`). Reads are kept 20 s (`stateDir/cache.json`).
 
 ## The record reopens, the line is computed
