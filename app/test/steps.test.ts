@@ -63,8 +63,8 @@ test("running task: the first step not done runs; a step waiting for Yuri waits,
 
 test("no condition and no done: unproven", () => {
   const s = go([{ label: "a" }, { label: "b", done: true }, { label: "c", by: "builder" }]).steps;
-  // a hand «done» with no condition is a claim, not proof: it stays unproven (hand)
-  expect(s.map((x: any) => x.unproven)).toEqual([true, true, true]);
+  // a hand «done» with no condition is a claim, not proof: it stays unproven (hand); a builder's step is read from the record (17 Dec)
+  expect(s.map((x: any) => x.unproven)).toEqual([true, true, false]);
   expect(s.map((x: any) => x.done)).toEqual([false, false, false]);
 });
 

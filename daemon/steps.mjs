@@ -5,10 +5,16 @@
 //   {pr:N, is:'check'|'review'|'open'|'merged'|'live'}  GitHub: the check or the review passed, the PR merged, or merged AND on the commit production serves
 //   {migration:'YYYYMMDDHHMMSS'}                         a row in supabase_migrations.schema_migrations
 //   {mail:{from:'wintermute', since:'ISO', to?:'lead'}}  a file from that sender, newer than `since`, in mailDir/<to>/{new,done}
+//   {nightly:'YYYY-MM-DD'}                               the nightly workflow's run of that London date concluded «success»
 //   {by:'yuri'}                                          what only he can do: done only when `done: true` is set by hand
-// A step with none of them and no `done` is «unproven»: the lead's memory is all it has.
+//   {by:'builder'|'front'|<peer>}                        a worker's step: it runs while the worker is seen in the record, waits with
+//                                                        its reason while none is, and is done when the worker delivered (workerProof)
+// A step with none of them and no `done` is «unproven»: the lead's memory is all it has ({by:'lead'} too: the lead writes no such step).
 
 export const MIGRATION = /^[0-9]{14}$/
+export const NIGHTLY = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/
+/** A worker of a step: the lead's builder, the front's, or a peer session (toyto); never Yura, never the lead itself. */
+export const isWorker = by => typeof by === 'string' && by !== '' && by !== 'yuri' && by !== 'lead'
 
 /**
  * What a «pr» of tasks.json names, checked at the edge before it reaches a query: { n } for a PR of this repo (12, "#12",
@@ -28,8 +34,36 @@ export function prRef(x, repo = '') {
   }
   return { bad: String(x) }
 }
-export const stepKey = s => s.label + '|' + JSON.stringify({ pr: s.pr ?? null, is: s.is ?? null, migration: s.migration ?? null, mail: s.mail ?? null, by: s.by ?? null })
-const hasCondition = s => !!(s.pr || s.migration || s.mail || s.by === 'yuri')
+// The key keeps its old shape for every step without «nightly», so the steps proven before stay proven (proven.json).
+export const stepKey = s => s.label + '|' + JSON.stringify({ pr: s.pr ?? null, is: s.is ?? null, migration: s.migration ?? null, mail: s.mail ?? null, by: s.by ?? null, ...(s.nightly ? { nightly: s.nightly } : {}) })
+export const hasCondition = s => !!(s.pr || s.migration || s.mail || s.nightly || s.by === 'yuri' || isWorker(s.by))
+
+const hmOf = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
+/**
+ * A worker's step, from the record alone (Yura, 17 Dec 11:32: «почему с вопросительным знаком???»).
+ * w: { task, builder: ms|null (a live builder of any session), front: ms|null (a live builder of the front's session, or its folder),
+ *      open: [n] (the task's open PRs), seen: {kind: {at, prs?}} (when the daemon first saw that worker on the task), prs: [{n, merged, lastAt}] }.
+ * Returns { proof: true } when the worker delivered; { live: {since}|{pr} } while it works; else { why } in the pane's words.
+ * Delivered: a builder or the front stopped, and a PR of the task has a commit after it began; a peer: every PR it worked is merged.
+ */
+export function workerProof(by, w) {
+  w = w ?? {}
+  const peer = by !== 'builder' && by !== 'front'
+  const live = peer ? ((w.open ?? []).length ? { pr: w.open[0] } : null)
+    : by === 'front' ? (w.front != null ? { since: w.front } : null)
+    : (w.builder ?? w.front) != null ? { since: w.builder ?? w.front } : null
+  if (live) return { live }
+  // seen is kept per step (its label): a worker seen on one step proves nothing of another.
+  const seen = w.seen?.[w.label ?? by]
+  const prs = w.prs ?? []
+  if (seen && peer && (seen.prs ?? []).length && seen.prs.every(n => prs.find(p => p.n === n)?.merged)) return { proof: true }
+  if (seen && !peer && prs.some(p => Number(p.lastAt) > seen.at)) return { proof: true }
+  const who = by === 'builder' ? 'сборщик' : by === 'front' ? 'фронт' : by
+  if (seen && peer) return { why: 'Никто не работает: у ' + by + ' нет открытого PR с «Task: ' + w.task + '», и его PR не слиты' }
+  if (seen) return { why: 'Никто не работает: ' + who + ' начал в ' + hmOf(seen.at) + ' и стоит без нового коммита в PR задачи' }
+  if (peer) return { why: 'Никто не работает: ' + by + ' — нет открытого PR с «Task: ' + w.task + '»' }
+  return { why: 'Никто не работает: нет ' + (by === 'front' ? 'сборщика фронта' : 'сборщика') + ' с «task: ' + w.task + '»' }
+}
 
 // Why a step could not be read, in the words of the pane's error line.
 function whyUnread(s, ctx, ref, p) {
@@ -37,6 +71,7 @@ function whyUnread(s, ctx, ref, p) {
   if (ref && !ref.n) return '«' + ref.bad + '»: не номер PR'
   if (s.migration) return 'миграция ' + s.migration
   if (s.mail) return 'письмо от ' + s.mail.from
+  if (s.nightly) return 'ночной прогон ' + s.nightly
   if (ref && !p) { const w = ctx.why?.(ref.n); return '#' + ref.n + (w ? ': ' + w : '') }
   return s.label
 }
@@ -47,6 +82,7 @@ function proofOf(s, ctx, p, ref) {
   if (ref && !ref.n) return null
   if (s.migration) return ctx.migrations ? ctx.migrations.has(s.migration) : null
   if (s.mail) return ctx.mail ? ctx.mail(s.mail) : null
+  if (s.nightly) { if (!NIGHTLY.test(String(s.nightly)) || !ctx.nightly) return null; const c = ctx.nightly(s.nightly); return c == null ? null : c === 'success' }
   if (s.pr) {
     if (!p) return null
     if (s.is === 'live') return !p.merged ? false : ctx.ancestors?.has(p.mergeOid) ? ctx.ancestors.get(p.mergeOid) : null
@@ -62,26 +98,33 @@ function proofOf(s, ctx, p, ref) {
 /**
  * own: the steps of tasks.json. by: Map of PR number to what GitHub says. ctx: { migrations: Set|null, ancestors: Map, mail: fn|null, repo?, why?: n => reason a PR was not read }.
  * sticky: Set of step keys the record proved before. at: the kinds of hands writing now. status: the task's.
+ * workers: what workerProof reads (a worker's step). judged: the task works now (running, not on Hold); default true.
  * Returns { steps, proved }: proved are the keys newly proved, for the caller to keep.
  */
-export function proveSteps({ own, by, ctx, sticky, at, status }) {
+export function proveSteps({ own, by, ctx, sticky, at, status, workers, judged = true }) {
   const proved = []
   const steps = own.map(s => {
     const ref = s.pr ? prRef(s.pr, ctx.repo ?? '') : null
     const p = ref?.n ? by.get(ref.n) ?? null : null
     const key = stepKey(s)
-    const proof = proofOf(s, ctx, p, ref)
-    const byRecord = proof === true && s.by !== 'yuri'
+    const worker = !s.pr && isWorker(s.by) ? workerProof(s.by, { task: '', open: [], seen: {}, prs: [], ...(workers ?? {}), label: s.label }) : null
+    const proof = worker ? (worker.proof === true) : proofOf(s, ctx, p, ref)
+    // A worker's proof is read anew each time and never kept in proven.json: its key names no task, and two tasks may have a step «Сборка».
+    const byRecord = proof === true && s.by !== 'yuri' && !worker
     if (byRecord && !sticky.has(key)) proved.push(key)
     // Done is what the record proves (or Yuri's own step, done by hand). A hand «done» of anyone else is a claim: it counts for nothing, and the step says so (hand).
-    const done = proof === true || sticky.has(key) || (s.done === true && s.by === 'yuri')
+    // A task that does not work now (on Hold, blocked, new) is not judged: its finished steps are history, not news (defect 7, 17 Dec).
+    const done = proof === true || (!worker && sticky.has(key)) || (s.done === true && (s.by === 'yuri' || !judged))
     const hand = !done && s.done === true
     // A merged PR whose deploy is not compared yet waits for the next slow read: that is a wait, not a failed read.
     const pending = !done && proof === null && !!p && s.is === 'live' && p.merged
     const unread = !done && proof === null && hasCondition(s) && !pending
     // A PR of another repo, or a word, is a line aside: never done, never the step in hand, never holding the task open.
     const aside = !!ref && !ref.n
-    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}), ...(aside ? { aside: true } : {}) }
+    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}), ...(aside ? { aside: true } : {}), ...(worker && !done ? { worker: worker.live ? { live: worker.live } : { why: worker.why } } : {}) }
+    // The nightly run that failed is red; one not run yet waits.
+    if (s.nightly && !done && proof === false && ctx.nightly) { const c = ctx.nightly(s.nightly); if (c && c !== 'success' && c !== 'none' && c !== 'in_progress' && c !== 'queued') return { label: s.label + ': ночной прогон красный (' + c + ')', ...base, red: true } }
+    if (worker && !done) return { label: s.label + (hand ? ': отмечен рукой, без доказательства' : ''), ...base, runs: !!worker.live, waits: !worker.live }
     // A step that could not be read says so; one of another repo or with no number says that instead; a hand «done» with no proof says so (it is not counted as done).
     const said = unread ? (ref?.foreign ? ': PR другого репозитория, окно его не читает' : ref && !ref.n ? ': не номер PR' : ': не прочитано') : pending ? ': выкладка ещё не сверена' : hand && !hasCondition(s) ? ': отмечен рукой, без доказательства' : ''
     if (!p || done) return { label: s.label + said, ...base, runs: !done && !s.pr && s.by === 'front' && at.has('фронт') }
@@ -89,12 +132,12 @@ export function proveSteps({ own, by, ctx, sticky, at, status }) {
     const failed = !p.draft && (((s.is === 'check' || s.is === 'live') && p.check?.conclusion === 'FAILURE') || ((s.is === 'review' || s.is === 'live') && p.review?.conclusion === 'FAILURE'))
     return { label: s.label + (failed ? (at.has('сборщик') ? ': красные, чинится' : ': красные') : '') + said, ...base, runs: act || (failed && at.has('сборщик')), red: failed }
   })
-  // A builder's own step: the first undone one runs while a builder writes.
-  if (at.has('сборщик') && !steps.some(s => s.red)) { const b = steps.find(s => s.by === 'builder' && !s.done && !s.aside); if (b) b.runs = true }
+  // A builder's own step: the first undone one runs while a builder writes (a folder of the task's trees, seen by its processes).
+  if (at.has('сборщик') && !steps.some(s => s.red)) { const b = steps.find(s => s.by === 'builder' && !s.done && !s.aside); if (b) { b.runs = true; b.waits = false } }
   // A running task: its first step that is not done is the one in hand, unless it is red or waits for the owner.
   if (status === 'running') {
     const first = steps.find(s => !s.done && !s.aside)
-    if (first && !first.red) { if (first.by === 'yuri') { first.waits = true; first.runs = false } else first.runs = true }
+    if (first && !first.red) { if (first.by === 'yuri' || (first.worker && first.waits)) { first.waits = true; first.runs = false } else first.runs = true }
   }
   return { steps, proved }
 }
@@ -108,7 +151,8 @@ export async function readMigrations(run, sqlRead, versions) {
   const [cmd, ...args] = sqlRead.split(/\s+/)
   const sql = "select version from supabase_migrations.schema_migrations where version in ('" + versions.join("','") + "')"
   const out = await run(cmd, [...args, sql])
-  if (out == null || !/version|[0-9]{14}|\(0 rows\)/.test(out)) return null
+  // Only psql's own answer is read: its «(N rows)» line closes it. Anything else (an error that names a «version») is unread, never «not applied».
+  if (out == null || !/^\([0-9]+ rows?\)\s*$/m.test(out)) return null
   return new Set(out.split('\n').map(l => l.trim()).filter(l => MIGRATION.test(l)))
 }
 
@@ -198,4 +242,19 @@ export async function cached(cache, key, now, read, ttl = 60000) {
   const v = await read()
   cache[key] = { at: now, v }
   return v
+}
+
+/** The runs of the nightly workflow (gh run list --json createdAt,status,conclusion,event) by their date in the zone:
+ *  {date: conclusion} for a finished run, {date: status} for one that runs. The scheduled run of a date stands (a run by hand
+ *  that day, cancelled or not, does not hide the night's result); else the newest. */
+export function nightlyByDate(runs, timeZone = 'Europe/London') {
+  const out = {}
+  const rank = r => (r.event === 'schedule' ? '1' : '0') + String(r.createdAt)
+  for (const r of [...(runs ?? [])].sort((a, b) => rank(b).localeCompare(rank(a)))) {
+    const ms = Date.parse(r.createdAt); if (!Number.isFinite(ms)) continue
+    const d = new Date(ms).toLocaleDateString('en-CA', { timeZone })
+    if (d in out) continue
+    out[d] = r.status === 'completed' ? (r.conclusion ?? 'none') : String(r.status ?? 'none').toLowerCase()
+  }
+  return out
 }
