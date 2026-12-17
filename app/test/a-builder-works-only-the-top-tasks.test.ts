@@ -12,11 +12,15 @@ const SCRIPT = join(import.meta.dir, "../../check/a-builder-works-only-the-top-t
 const FIXTURE = join(import.meta.dir, "fixtures/the-turn");
 const root = mkdtempSync(join(tmpdir(), "the-turn-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+// The record of busy plan-live writes (busy.mjs); the hook never renews it here (MEANDER_REFRESH=false), so no test runs the live daemon.
+const busyFile = (tasks: Record<string, unknown[]>, at = new Date().toISOString()) => { const f = join(root, "busy-" + Math.random().toString(36).slice(2) + ".json"); writeFileSync(f, JSON.stringify({ at, tasks, unread: {} })); return f; };
+const NOBODY = busyFile({});
+const IN_CHECK = [{ kind: "gates", pr: 3600, text: "PR #3600 in check (check in_progress)" }];
 
 const hook = (input: Record<string, unknown>, env: Record<string, string> = {}, plan = FIXTURE) => {
   const done = spawnSync("python3", [SCRIPT], {
     input: JSON.stringify({ tool_name: "Agent", tool_input: input }), encoding: "utf8",
-    env: { ...process.env, MEANDER_PLAN: plan, MEANDER_LOAD: "0", MEANDER_CORES: "8", ...env },
+    env: { ...process.env, MEANDER_PLAN: plan, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", ...env },
   });
   expect(done.status).toBe(0);
   return done.stdout.trim() ? (JSON.parse(done.stdout).hookSpecificOutput.permissionDecisionReason as string) : "";
@@ -24,32 +28,26 @@ const hook = (input: Record<string, unknown>, env: Record<string, string> = {}, 
 const brief = (task: string) => ({ subagent_type: "general-purpose", prompt: "Build it.\ntask: " + task + "\nmore words" });
 
 describe("the hook of Agent reads the one rule of the turn", () => {
-  it("allows the top task and refuses the one below it, naming the top task that is not full", () => {
+  it("allows the top task and refuses the one below it, naming the top task and what the record counted", () => {
     expect(hook(brief("top"))).toBe("");
     const no = hook(brief("lower"));
-    expect(no).toContain("«top»");
+    expect(no).toContain("«top» (1): not busy: nobody works");
     expect(no).toMatch(/split/i);
-    expect(no).toContain("«full»");
   });
 
-  it("allows the lower task once the top one writes a fresh «full», the load under 70% of the cores", () => {
-    const dir = join(root, "full");
-    mkdirSync(dir, { recursive: true });
-    copyFileSync(join(FIXTURE, "yuri.json"), join(dir, "yuri.json"));
-    const full = { why: "its PR waits for the deploy of #3600", at: new Date().toISOString() };
-    writeFileSync(join(dir, "tasks.json"), JSON.stringify([{ id: "top", status: "running", steps: [], full }, { id: "lower", status: "running", steps: [] }]));
-    expect(hook(brief("lower"), {}, dir)).toBe("");
-    expect(hook(brief("top"), { MEANDER_LOAD: "6" }, dir)).toContain("70%");
-    expect(hook(brief("lower"), { MEANDER_LOAD: "6" }, dir)).toBe("");
+  it("allows the lower task while the record holds the top one busy, the load under 70% of the cores", () => {
+    const busy = busyFile({ top: IN_CHECK });
+    expect(hook(brief("lower"), { MEANDER_BUSY: busy })).toBe("");
+    expect(hook(brief("top"), { MEANDER_LOAD: "6", MEANDER_BUSY: busy })).toContain("70%");
+    expect(hook(brief("lower"), { MEANDER_LOAD: "6", MEANDER_BUSY: busy })).toBe("");
   });
 
-  it("has no limit of two: the third task gets a builder when the two above it are full", () => {
+  it("has no limit of two: the third task gets a builder when the record holds the two above it busy", () => {
     const dir = join(root, "three");
     mkdirSync(dir, { recursive: true });
-    const full = { why: "its PR waits for the deploy of #3600", at: new Date().toISOString() };
     writeFileSync(join(dir, "yuri.json"), JSON.stringify({ approved: ["a", "b", "c"], paused: [] }));
-    writeFileSync(join(dir, "tasks.json"), JSON.stringify([{ id: "a", status: "running", full }, { id: "b", status: "running", full }, { id: "c", status: "running" }]));
-    expect(hook(brief("c"), {}, dir)).toBe("");
+    writeFileSync(join(dir, "tasks.json"), JSON.stringify([{ id: "a", status: "running" }, { id: "b", status: "running" }, { id: "c", status: "running" }]));
+    expect(hook(brief("c"), { MEANDER_BUSY: busyFile({ a: IN_CHECK, b: IN_CHECK }) }, dir)).toBe("");
   });
 
   it("keeps: a brief with no «task:» line is refused, a read-only agent passes, another tool passes", () => {

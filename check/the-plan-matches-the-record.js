@@ -11,6 +11,8 @@ const STATE = C.stateDir || require("path").join(require("os").homedir(), ".loca
 // The Meander daemon (record.mjs, plan-live.mjs) is the record of the plan: PRs join tasks by «Task: <id>» (joined.json); «line», «nag», «working», done are computed. Read the same, import its functions.
 const { holdsNag, workedNow, heldWhy } = await import(PL + "/record.mjs");
 const { hasCondition } = await import(PL + "/steps.mjs");
+// The turn by the same count as the hook of Agent (the-turn.mjs over the record of busy that plan-live wrote).
+const { theTurn, countOf } = await import(PL + "/the-turn.mjs");
 const T = JSON.parse(fs.readFileSync(PL + "/tasks.json", "utf8"));
 const J = (() => { try { return JSON.parse(fs.readFileSync(STATE + "/joined.json", "utf8")); } catch { return {}; } })();
 for (const t of T) if (J[t.id]) t.prs = [...new Set([...(t.prs || []), ...J[t.id]])];
@@ -82,10 +84,12 @@ try { busy = JSON.parse(fs.readFileSync(PL + "/cores.json", "utf8")).busy3 ?? 10
 const byId = new Map(T.map((t) => [t.id, t]));
 const order = (Y.approved || []).map((id) => byId.get(id)).filter((t) => t && t.status !== "done");
 const waitsOnOthers = (t) => (/^(Ждёт:|Фронт:)/.test((((live || {}).tasks || {})[t.id] || {}).line || "")) || ((t.left || []).length > 0 && (t.left || []).every((s) => /^(Ждёт:|Фронт:)/.test(s.trim())));
-// Yuri, 14:34: while the cores are free, the next task of the list joins the turn. The cores service keeps the turn; read it.
-const turnIds = (() => { try { return JSON.parse(fs.readFileSync(PL + "/cores.json", "utf8")).turn || []; } catch { return []; } })();
-const turn = order.filter((t) => turnIds.includes(t.id));
-if (turn.length === 0 && order[0]) turn.push(order[0]);
+// Yuri, 14:34: while the cores are free, the next task of the list joins the turn. 17 Dec: the turn is counted here as the hook
+// counts it (the-turn.mjs, the record of busy plan-live wrote), never read from cores.json, which lagged a stopped builder.
+const counted = live.busy && typeof live.busy === "object" ? live.busy : null;
+if (!counted) out.push("the turn could not be counted: plan-live gave no record of busy (its run failed); the lines of the turn below read the top task only");
+const turnRead = theTurn({ approved: Y.approved || [], paused: Y.paused || [], tasks: T, now, busy: counted || {} });
+const turn = counted ? order.filter((t) => turnRead.turn.includes(t.id)) : order.slice(0, 1);
 const inTurn = new Set(turn.map((t) => t.id));
 // Yuri, 9 Dec 2026 16:03: «почему вторую задачу нельзя было разложить на подзадачи и выполнять на 10 ядрах тоже?» With the cores free, the top task that works with one builder or none is split into parallel parts.
 { const hm = new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' }); const quiet = hm >= '02:25' && hm < '03:45'; /* Yuri 14 Nov: nothing heavy 02:25–03:45 London */ const top = turn.find((t) => !waitsOnOthers(t)); if (!quiet && top && busy < 50 && !workedNow(LT(top))) /* 17 Dec 12:37: «no builder» while one was alive: the record says who works, never the hand field «agents» */ console.log(top.id + ": the cores are " + (100 - busy) + "% free and the top task has no builder: split it into independent parts (builders on Sonnet, Yuri 9 Dec 16:45; builders run no typecheck) and start a builder on each now"); }
@@ -95,7 +99,12 @@ for (const t of order) {
   const work = (t.left || []).filter((s) => !/^(Ждёт:|Фронт:)/.test(s.trim()));
   if (inTurn.has(t.id)) { if (work.length && !doing) out.push(`${t.id}: IN TURN (${order.indexOf(t) + 1}) and nobody works it: start its next step now («${work[0].slice(0, 60)}»)`); }
   // Yuri, 9 Dec 14:34: «если две работают и капасити есть — берёшь следующую в списке». Out of turn is stopped only when the cores are busy.
-  else if (doing && LT(t) && LT(t).working && busy >= 50) out.push(`${t.id}: OUT OF TURN (${order.indexOf(t) + 1}) and a builder works it: the tasks above it do not wait on others — stop it`);
+  // 17 Dec: «a builder works it» is the record's live builder (busy.mjs), never a gate run, a tree or the hand field «agents».
+  else if (counted && busy >= 50) {
+    const b = (counted[t.id] || []).find((r) => r.kind === "builder");
+    const above = turnRead.order.indexOf(t.id) < 0 ? "it is on Hold" : turnRead.order.slice(0, turnRead.order.indexOf(t.id)).map((id) => `«${id}» (${turnRead.order.indexOf(id) + 1}): ${countOf(byId.get(id), now, counted).said}`).join?.("; ") ?? "";
+    if (b) out.push(`${t.id}: OUT OF TURN (${order.indexOf(t) + 1}) and a ${b.text} works it; above it: ${above} — stop it`);
+  }
 }
 // Yura, 8 Dec 14:36: «он явно отстает в этом окне и поэтому бесполезен». The words of a running task (note, «Ждёт:», steps) are
 // the lead's to keep true: a running task whose words were not rewritten for 3 hours is a line here (textAt, written by setTask).

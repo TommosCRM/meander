@@ -1,11 +1,13 @@
 // What really runs now, for the pane «План Tommos». Read only: GitHub (GraphQL, the deploys), the builders' transcripts' age, the worktrees' newest file.
 import { execFile } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync, openSync, readSync, closeSync, renameSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync, openSync, readSync, closeSync, renameSync, appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
 import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf } from './the-pause.mjs'
+import { busyReasons, stoppedAtOf, peerWait, readPeerMail } from './busy.mjs'
+import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
 const DIR = C.planDir, T = C.taskOutputs
@@ -68,7 +70,22 @@ try { if (runsNow.changed) { mkdirSync(STATE, { recursive: true }); writeFileSyn
 // A builder: a transcript whose turn has not ended, written in the last 3 minutes or silent up to 30 while a tool call of it runs.
 // A transcript in the front's session folder (…-front) is the front's builder; any other is the lead's.
 const kindOf = p => /-front\/[^/]+\/subagents\//.test(p) ? 'front' : 'builder'
-const workersSeenNow = scanWorkers({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf, tail: tailOf }, Date.now(), live.map(t => t.id), { kindOf, briefOf: f => briefPathsOf(f, C.repoDir ?? '') })
+// A builder its session recorded as stopped (a «completed», «killed» or «failed» notification of its task-id in the last 8 MB of
+// the session's transcript, <session>.jsonl beside <session>/subagents/) is no builder from that moment (17 Dec: TaskStop).
+const parentTails = new Map()
+const stoppedAt = p => {
+  const m = /^(.*)\/([^/]+)\/subagents\/(?:agent-)?([^/]+)\.jsonl$/.exec(p)
+  if (!m) return null
+  const parent = m[1] + '/' + m[2] + '.jsonl'
+  if (!parentTails.has(parent)) {
+    let s = null
+    try { const size = statSync(parent).size, n = Math.min(8e6, size), b = Buffer.alloc(n), fd = openSync(parent, 'r'); try { readSync(fd, b, 0, n, size - n) } finally { closeSync(fd) } s = b.toString('utf8') } catch {}
+    parentTails.set(parent, s)
+  }
+  const tail = parentTails.get(parent)
+  return tail ? stoppedAtOf(tail, m[3]) : null
+}
+const workersSeenNow = scanWorkers({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf, tail: tailOf, stoppedAt }, Date.now(), live.map(t => t.id), { kindOf, briefOf: f => briefPathsOf(f, C.repoDir ?? '') })
 const builders = new Map([...workersSeenNow].map(([id, o]) => [id, o.from]))
 const frontBuilders = new Map([...workersSeenNow].filter(([, o]) => o.kinds.has('front')).map(([id, o]) => [id, o.from]))
 let joinedChanged = false
@@ -94,7 +111,9 @@ const of = n => {
   return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, check: last('check'), review: last('review') }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
-const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
+// The command lines of this box, for the merge jobs the lead armed (busy.mjs armedJob).
+const cmdlines = []
+const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); if (/merge|arm/.test(a)) cmdlines.push(a.replace(/\0/g, ' ').trim()); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
 const runsIn = d => cwds.some(c => c === d || c.startsWith(d + '/'))
 const ages = async t => {
   const out = []
@@ -147,6 +166,8 @@ for (const id of Object.keys(seenAll)) if (!live.some(t => t.id === id)) { delet
 const where = { at: new Date().toISOString(), prs: {}, branches: {}, dirs: {} }
 const answer = { at: new Date().toISOString(), ok: true, error: '', tasks: {} }
 const unreadWhy = new Set()
+// The count of busy, by task (busy.mjs), and what each task's open steps wait for (hold.mjs): written to busy.json, read by the turn.
+const busyNow = {}, busyUnread = {}, waitOf = {}
 for (const t of live) {
   const ps = [...new Set([...(t.prs ?? []), ...joinedNow(t)].map(x => prRef(x, C.repo).n).filter(Boolean))].map(of).filter(Boolean)
   for (const p of ps) where.prs[p.n] = t.id
@@ -198,6 +219,19 @@ for (const t of live) {
   // A task whose every step the record proves is done; the daemon is the one writer of that field.
   // Never while a builder, the front or a gate works it, while it is on Hold or not running, or while a question to Yura is open.
   if (mayClose({ steps, builder: builders.get(t.id) ?? null, ps, status: t.status, working: moving, paused: paused.includes(t.id), asks: t.asks ?? [] })) finished.push(t.id)
+  // The step in hand waits for what the record will show (a nightly run of its date, a mail not come); a peer named by «full» counts only by the lead's mail to it.
+  const inHandAt = steps.findIndex(s => !s.done && !s.aside), sIn = own[inHandAt], pIn = steps[inHandAt]
+  const recordWaits = !sIn || pIn.unread || pIn.red ? [] : sIn.nightly ? ['ночной прогон ' + sIn.nightly] : sIn.mail ? ['письмо от ' + sIn.mail.from] : []
+  const peerName = typeof t.full?.peer === 'string' ? t.full.peer.trim() : ''
+  const peer = peerName && C.mailDir ? peerWait(t, Date.now(), readPeerMail({ exists: existsSync, list: readdirSync, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadMailbox ?? 'tommos-dev', peerName)) : null
+  busyNow[t.id] = busyReasons({ builder: workersSeenNow.get(t.id) ?? null, ps, deploys: dep ? deploys : [], procs: cmdlines, waits: recordWaits, peer })
+  if (!busyNow[t.id].length) {
+    // A PR of the task GitHub did not answer, or the deploys not read while a merged PR waits for its deploy: its count is not known.
+    const notRead = [...new Set([...(t.prs ?? []), ...joinedNow(t)].map(x => prRef(x, C.repo).n).filter(Boolean))].filter(n => !data[n])
+    if (notRead.length) busyUnread[t.id] = notRead.map(n => '#' + n + ': ' + (miss[n] ?? gq.error ?? 'не прочитан')).join(', ')
+    else if (!dep && ps.some(p => p.merged && !p.live)) busyUnread[t.id] = 'the deploys were not read'
+  }
+  waitOf[t.id] = waitOfTask({ own, steps })
   answer.tasks[t.id] = { prs: ps.map(p => p.n), moving, reopened: reopened.find(r => r.id === t.id)?.line ?? undefined, working: moving, now, waits, steps, line: w.line ?? '', nag: !(now.length > 0) && !holdsNag(w.line) }
 }
 // A read that failed or came in part is never silent: the error line names what was not read (the pane counts those steps apart).
@@ -208,6 +242,22 @@ if (unreadWhy.size || whole) {
   const head = !whole ? '' : whole === 'GitHub не ответил' ? whole : 'GitHub отказал: ' + whole.replace(/\.$/, '')
   answer.error = [head, items.length ? 'Не прочитано: ' + items.slice(0, 8).join('; ') + (items.length > 8 ? '; ещё ' + (items.length - 8) : '') : ''].filter(Boolean).join('. ')
 }
+answer.busy = busyNow
+answer.busyUnread = busyUnread
+try { mkdirSync(STATE, { recursive: true }); writeFileSync(joinPath(STATE, 'busy.json.tmp'), JSON.stringify({ at: new Date().toISOString(), tasks: busyNow, unread: busyUnread })); renameSync(joinPath(STATE, 'busy.json.tmp'), joinPath(STATE, 'busy.json')) } catch {}
+// Hold by itself (hold.mjs): the file of approvals is read again right before its write, and only «paused» changes in it.
+try {
+  const heldFile = joinPath(STATE, 'held.json'), heldBefore = readJson(heldFile, {})
+  const fy = DIR + '/' + C.approvalsFile, ytext = readFileSync(fy, 'utf8'), y2 = JSON.parse(ytext)
+  const h = holdMoves({ live: live.map(t => ({ id: t.id, status: t.status })), paused: y2.paused ?? [], started: y2.started ?? [], held: heldBefore, waitOf, busy: busyNow, now: Date.now() })
+  if (h.moves.length) {
+    writeFileSync(fy + '.tmp', theApprovalsAfter(ytext, h.paused)); renameSync(fy + '.tmp', fy)
+    const f = DIR + '/tasks.json'; const out = markHold(readFileSync(f, 'utf8'), h.moves); writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f)
+    appendFileSync(DIR + '/plan.log', h.moves.map(m => new Date().toISOString() + ' ' + m.id + ': ' + m.line + '\n').join(''))
+    answer.hold = h.moves
+  }
+  if (JSON.stringify(h.held) !== JSON.stringify(heldBefore)) { mkdirSync(STATE, { recursive: true }); writeFileSync(heldFile + '.tmp', JSON.stringify(h.held)); renameSync(heldFile + '.tmp', heldFile) }
+} catch {}
 try { if (finished.length) { const f = DIR + '/tasks.json'; const text = readFileSync(f, 'utf8'); const out = markDone(text, finished, new Date().toISOString()); writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f); for (const id of finished) answer.tasks[id].done = true } } catch {}
 try { if (seenChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(seenFile + '.tmp', JSON.stringify(seenAll)); renameSync(seenFile + '.tmp', seenFile) } } catch {}
 try { mkdirSync(STATE, { recursive: true }); writeFileSync(joinPath(STATE, 'where.json.tmp'), JSON.stringify(where)); renameSync(joinPath(STATE, 'where.json.tmp'), joinPath(STATE, 'where.json')) } catch {}

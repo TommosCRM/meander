@@ -12,7 +12,7 @@ The plan lives in a folder of plain files that Meander reads and writes:
 | File | Written by | What it holds |
 |---|---|---|
 | `tasks.json` | the lead session | the tasks: id, title, status (`new`, `running`, `blocked`, `done`), note, steps, the questions for the owner, pull requests |
-| the file of approvals (`approvalsFile` in the config) | the owner's presses only | `approved` (in order), `paused`, `started`, `checked` |
+| the file of approvals (`approvalsFile` in the config) | the owner's presses; `paused` also the daemon's Hold (below) | `approved` (in order), `paused`, `started`, `checked` |
 | `cores.json` | the CPU guard (`daemon/the-cores.mjs`) | how busy the CPU is, and which task it paused |
 | `presses.jsonl` | the app | one line `{at, text}` for each press that speaks to the lead |
 
@@ -142,8 +142,22 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 
 - The order is the file of approvals' `approved`, minus `paused`, minus the tasks that are done.
 - A task **passes the turn on** when it waits for the owner (status `blocked`, or its first open step is `"by": "yuri"`), or
-  when the lead writes that it cannot use more cores now: `"full": {"why": "<the serial step or outside wait that holds it>",
-  "at": "<ISO>"}` in `tasks.json`. A `full` is read for 30 minutes from `at`, and only with a `why` of 20 characters or more.
+  when the record holds it **busy** (`daemon/busy.mjs`; never written by hand). Busy is a serial step of the task in work:
+  - a live builder of the task (its transcript, as «A builder works» above; a builder whose session recorded it stopped — a
+    `completed`, `killed` or `failed` notification of its task-id in `<session>.jsonl` — is no builder from that moment);
+  - an open PR of the task whose gates (check, review) are queued or running;
+  - a deploy run of its merged PR that has not completed;
+  - a merge job armed for its PR (a process whose command is a merge or arm script and names the PR);
+  - the step in hand waits for a nightly run of a date or for a mail that has not come;
+  - a wait for a peer session, the one case the hand field `full` is read: `"full": {"why": "<20+ characters>", "peer": "toyto"}`
+    counts only while the record shows the lead's mail to that peer (`mailDir/<peer>/{new,work,done}`, from `leadMailbox`,
+    default `tommos-dev`, in the last 24 hours) with no mail of the peer to the lead after it. A `full` with no such mail —
+    «waits for the front's free place», «one builder in one branch» — passes nothing on (17 Dec 18:11).
+  It stops being busy the minute none of these holds. `plan-live.mjs` counts it and writes `stateDir/busy.json`
+  (`{at, tasks: {id: [{kind, text}]}, unread: {id: why}}`) and the field `busy` of its answer.
+- The hook reads `busy.json` (or `MEANDER_BUSY`); one older than 45 s is renewed once by `MEANDER_REFRESH` (default:
+  `node daemon/plan-live.mjs`); a count it still cannot read refuses with its reason (fail-closed). The CPU guard calls the
+  same `theTurn` with no count: it reads `busy.json` up to 2 minutes old, older counts nobody busy.
 - **The turn** is the order up to and including the first task that does not pass the turn on. There is no fixed width.
 - The CPU guard freezes the heavy processes of a task below the turn, and frees them when the turn reaches it (`cores.json`
   `turn`, `first`).
@@ -152,8 +166,27 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   `trees`/`dirs`, a worktree a live builder's brief names, an open PR's branch, a folder `wt-<id>`), or by a PR a command of
   its chain names (`merge-with-the-lock.sh 3750`). `cores.json` names each process of no task: its command and folder.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
-  it only while the 1-minute load is under 70% of the cores. A refusal names the task above that is not full and tells the
-  lead to split it into parallel parts or to write its `full`.
+  it only while the 1-minute load is under 70% of the cores. A refusal names what it counted for each task above
+  (««a» (1): busy: builder a1b2c3d4… since 17:04; «b» (2): not busy: nobody works, no PR in check, …») and tells the lead to
+  split the task that stops the turn into parallel parts.
+- The plan check counts the turn the same way (`theTurn` over plan-live's `busy`) and says «OUT OF TURN» only for a task
+  whose live builder the record shows.
+
+## Hold by itself (daemon/hold.mjs)
+
+- A step may wait for something outside us: `{"label": "Meta одобрила приложение", "waits": "outside"}`. It is done only by a
+  hand `"done": true` (as `by: yuri`), or by its own condition when it has one (a mail, say).
+- `plan-live.mjs` moves a `running` task into `paused` of the file of approvals when every open step of it waits outside — a
+  nightly run of a date not run yet, or a `waits: outside` step — and no work holds it busy (a builder, its gates, a deploy, a
+  merge job). It takes the task out when that thing arrives (the nightly ran, the step is proven or its mark is cleared), and a
+  red nightly or a new step of work takes it out too. A read that fails moves nothing.
+- Only a task it put there itself: `stateDir/held.json` keeps who paused it (`{id: {at, why}}`). A task the owner paused by his
+  own press is never taken out by the program. A task he started from the program's Hold («Запуск») is not held again for
+  the same wait.
+- Only `paused` changes in the file of approvals; `approved` (the order) and every other field stay as they were.
+- Each move writes one line first in the task's `note` («в Hold: ждёт ночной прогон 2026-12-18», «из Hold: …») and one line
+  in the plan's log, `planDir/plan.log` (`<ISO> <id>: <line>`); the answer of `plan-live.mjs` carries them as `hold`.
+
 
 ## The order hook
 

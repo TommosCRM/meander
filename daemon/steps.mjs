@@ -7,6 +7,9 @@
 //   {mail:{from:'wintermute', since:'ISO', to?:'lead'}}  a file from that sender, newer than `since`, in mailDir/<to>/{new,done}
 //   {nightly:'YYYY-MM-DD'}                               the nightly workflow's run of that London date concluded «success»
 //   {by:'yuri'}                                          what only he can do: done only when `done: true` is set by hand
+//   {waits:'outside', label}                             a wait for something outside us (Meta's approval, a customer): done only
+//                                                        when `done: true` is set by hand, or by its own condition if it has one;
+//                                                        a task whose only open steps wait outside goes to Hold by itself (hold.mjs)
 //   {by:'builder'|'front'|<peer>}                        a worker's step: it runs while the worker is seen in the record, waits with
 //                                                        its reason while none is, and is done when the worker delivered (workerProof)
 // A step with none of them and no `done` is «unproven»: the lead's memory is all it has ({by:'lead'} too: the lead writes no such step).
@@ -36,7 +39,9 @@ export function prRef(x, repo = '') {
 }
 // The key keeps its old shape for every step without «nightly», so the steps proven before stay proven (proven.json).
 export const stepKey = s => s.label + '|' + JSON.stringify({ pr: s.pr ?? null, is: s.is ?? null, migration: s.migration ?? null, mail: s.mail ?? null, by: s.by ?? null, ...(s.nightly ? { nightly: s.nightly } : {}) })
-export const hasCondition = s => !!(s.pr || s.migration || s.mail || s.nightly || s.by === 'yuri' || isWorker(s.by))
+export const hasCondition = s => !!(s.pr || s.migration || s.mail || s.nightly || s.by === 'yuri' || isWorker(s.by) || s.waits === 'outside')
+/** A step that waits outside with no condition of its own: like «by: yuri», a hand «done» proves it. */
+export const outsideOnly = s => s?.waits === 'outside' && !s.pr && !s.migration && !s.mail && !s.nightly && !isWorker(s.by)
 
 const hmOf = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
 /**
@@ -78,7 +83,7 @@ function whyUnread(s, ctx, ref, p) {
 
 // true: the record proves it. false: the record says not yet. null: the record could not be read (never a guess).
 function proofOf(s, ctx, p, ref) {
-  if (s.by === 'yuri') return s.done === true
+  if (s.by === 'yuri' || outsideOnly(s)) return s.done === true
   if (ref && !ref.n) return null
   if (s.migration) return ctx.migrations ? ctx.migrations.has(s.migration) : null
   if (s.mail) return ctx.mail ? ctx.mail(s.mail) : null
@@ -110,18 +115,18 @@ export function proveSteps({ own, by, ctx, sticky, at, status, workers, judged =
     const worker = !s.pr && isWorker(s.by) ? workerProof(s.by, { task: '', open: [], seen: {}, prs: [], ...(workers ?? {}), label: s.label }) : null
     const proof = worker ? (worker.proof === true) : proofOf(s, ctx, p, ref)
     // A worker's proof is read anew each time and never kept in proven.json: its key names no task, and two tasks may have a step «Сборка».
-    const byRecord = proof === true && s.by !== 'yuri' && !worker
+    const byRecord = proof === true && s.by !== 'yuri' && !outsideOnly(s) && !worker
     if (byRecord && !sticky.has(key)) proved.push(key)
     // Done is what the record proves (or Yuri's own step, done by hand). A hand «done» of anyone else is a claim: it counts for nothing, and the step says so (hand).
     // A task that does not work now (on Hold, blocked, new) is not judged: its finished steps are history, not news (defect 7, 17 Dec).
-    const done = proof === true || (!worker && sticky.has(key)) || (s.done === true && (s.by === 'yuri' || !judged))
+    const done = proof === true || (!worker && sticky.has(key)) || (s.done === true && (s.by === 'yuri' || outsideOnly(s) || !judged))
     const hand = !done && s.done === true
     // A merged PR whose deploy is not compared yet waits for the next slow read: that is a wait, not a failed read.
     const pending = !done && proof === null && !!p && s.is === 'live' && p.merged
     const unread = !done && proof === null && hasCondition(s) && !pending
     // A PR of another repo, or a word, is a line aside: never done, never the step in hand, never holding the task open.
     const aside = !!ref && !ref.n
-    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}), ...(aside ? { aside: true } : {}), ...(worker && !done ? { worker: worker.live ? { live: worker.live } : { why: worker.why } } : {}) }
+    const base = { done, runs: false, red: false, waits: false, unproven: !hasCondition(s) && !done, hand, unread, by: s.pr ? null : (s.by ?? null), ...(unread ? { why: whyUnread(s, ctx, ref, p) } : {}), ...(aside ? { aside: true } : {}), ...(s.waits === 'outside' ? { outside: true } : {}), ...(worker && !done ? { worker: worker.live ? { live: worker.live } : { why: worker.why } } : {}) }
     // The nightly run that failed is red; one not run yet waits.
     if (s.nightly && !done && proof === false && ctx.nightly) { const c = ctx.nightly(s.nightly); if (c && c !== 'success' && c !== 'none' && c !== 'in_progress' && c !== 'queued') return { label: s.label + ': ночной прогон красный (' + c + ')', ...base, red: true } }
     if (worker && !done) return { label: s.label + (hand ? ': отмечен рукой, без доказательства' : ''), ...base, runs: !!worker.live, waits: !worker.live }
@@ -137,7 +142,7 @@ export function proveSteps({ own, by, ctx, sticky, at, status, workers, judged =
   // A running task: its first step that is not done is the one in hand, unless it is red or waits for the owner.
   if (status === 'running') {
     const first = steps.find(s => !s.done && !s.aside)
-    if (first && !first.red) { if (first.by === 'yuri' || (first.worker && first.waits)) { first.waits = true; first.runs = false } else first.runs = true }
+    if (first && !first.red) { if (first.by === 'yuri' || first.outside || (first.worker && first.waits)) { first.waits = true; first.runs = false } else first.runs = true }
   }
   return { steps, proved }
 }

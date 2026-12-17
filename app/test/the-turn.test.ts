@@ -11,7 +11,10 @@ const ago = (min: number) => new Date(NOW - min * 60000).toISOString();
 const WHY = "its PR waits for the deploy of #3600";
 type Task = Record<string, unknown>;
 const t = (id: string, more: Task = {}): Task => ({ id, title: id, status: "running", steps: [], ...more });
-const plan = (tasks: Task[], more: Record<string, unknown> = {}) => ({ approved: tasks.map((x) => x.id as string), paused: [] as string[], tasks, now: NOW, load: 0, cores: 8, ...more });
+const plan = (tasks: Task[], more: Record<string, unknown> = {}) => ({ approved: tasks.map((x) => x.id as string), paused: [] as string[], tasks, now: NOW, load: 0, cores: 8, busy: {} as Record<string, unknown[]>, ...more });
+// 17 Dec: busy is counted from the record (busy.mjs); a PR of the task in check is one reason.
+const BUSY = [{ kind: "gates", pr: 3600, text: "PR #3600 in check (check in_progress)" }];
+const PEER = (more: Record<string, unknown> = {}) => ({ why: WHY, at: ago(5), peer: "toyto", ...more });
 
 describe("one reader of the rule", () => {
   it("the CPU guard and the hook of Agent both read daemon/the-turn.mjs and hold no order of their own", async () => {
@@ -34,31 +37,27 @@ describe("a task passes the turn on", () => {
     expect(passesTheTurnOn(t("a", { steps: [{ label: "x" }, { label: "y", by: "yuri" }] }), NOW)).toBe(false);
   });
 
-  it("when its «full» says why in 20 characters or more and is under 30 minutes old", () => {
-    expect(passesTheTurnOn(t("a", { full: { why: WHY, at: ago(5) } }), NOW)).toBe(true);
-    expect(passesTheTurnOn(t("a", { full: { why: WHY, at: ago(29) } }), NOW)).toBe(true);
+  it("when the record holds it busy", () => {
+    expect(passesTheTurnOn(t("a"), NOW, { a: BUSY })).toBe(true);
+    expect(passesTheTurnOn(t("a"), NOW, { a: [] })).toBe(false);
   });
 
-  it("not when «full» is older than 30 minutes, has a short or empty why, or an «at» that is no time", () => {
-    expect(passesTheTurnOn(t("a", { full: { why: WHY, at: ago(31) } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: { why: "waits for CI", at: ago(1) } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: { why: "                         ", at: ago(1) } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: { at: ago(1) } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: { why: WHY, at: "soon" } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: { why: WHY, at: new Date(NOW + 3600000).toISOString() } }), NOW)).toBe(false);
-    expect(passesTheTurnOn(t("a", { full: true }), NOW)).toBe(false);
+  it("never by a hand «full», whatever it says: only the record passes the turn on (17 Dec 18:11)", () => {
+    expect(passesTheTurnOn(t("a", { full: PEER() }), NOW)).toBe(false);
+    expect(passesTheTurnOn(t("a", { full: { why: "waits for front's free place, nothing to do here", at: ago(1) } }), NOW)).toBe(false);
+    expect(passesTheTurnOn(t("a", { full: PEER() }), NOW, { a: [{ kind: "peer", text: "waits for toyto: mail m1 sent 17:00, no answer yet" }] })).toBe(true);
   });
 });
 
 describe("the turn", () => {
   it("is the order minus paused minus done, up to and including the first task that does not pass the turn on", () => {
-    const tasks = [t("a", { status: "done" }), t("b", { status: "blocked" }), t("c", { full: { why: WHY, at: ago(2) } }), t("p"), t("d"), t("e")];
-    expect(theTurn(plan(tasks, { paused: ["p"] }))).toEqual({ order: ["b", "c", "d", "e"], first: "d", turn: ["b", "c", "d"] });
+    const tasks = [t("a", { status: "done" }), t("b", { status: "blocked" }), t("c"), t("p"), t("d"), t("e")];
+    expect(theTurn(plan(tasks, { paused: ["p"], busy: { c: BUSY } }))).toEqual({ order: ["b", "c", "d", "e"], first: "d", turn: ["b", "c", "d"] });
   });
 
   it("has no limit of two: every task passes, every task is in turn", () => {
-    const tasks = ["a", "b", "c", "d"].map((id) => t(id, { full: { why: WHY, at: ago(1) } }));
-    expect(theTurn(plan(tasks))).toEqual({ order: ["a", "b", "c", "d"], first: null, turn: ["a", "b", "c", "d"] });
+    const tasks = ["a", "b", "c", "d"].map((id) => t(id));
+    expect(theTurn(plan(tasks, { busy: { a: BUSY, b: BUSY, c: BUSY, d: BUSY } }))).toEqual({ order: ["a", "b", "c", "d"], first: null, turn: ["a", "b", "c", "d"] });
   });
 
   it("is only the top task while the top task does not pass the turn on", () => {
@@ -71,30 +70,33 @@ describe("the turn", () => {
 });
 
 describe("a builder may start", () => {
-  const tasks = [t("a", { full: { why: WHY, at: ago(3) } }), t("b"), t("c")];
+  const tasks = [t("a"), t("b"), t("c")];
+  const busy = { a: BUSY };
 
   it("for the first task that does not pass the turn on, whatever the load", () => {
-    expect(mayABuilderStart({ ...plan(tasks, { load: 20 }), task: "b" })).toEqual({ ok: true });
+    expect(mayABuilderStart({ ...plan(tasks, { load: 20, busy }), task: "b" })).toEqual({ ok: true });
   });
 
   it("for a task above it only while the 1-minute load is under 70% of the cores", () => {
-    expect(mayABuilderStart({ ...plan(tasks, { load: 5.5 }), task: "a" })).toEqual({ ok: true });
-    const no = mayABuilderStart({ ...plan(tasks, { load: 5.6 }), task: "a" });
+    expect(mayABuilderStart({ ...plan(tasks, { load: 5.5, busy }), task: "a" })).toEqual({ ok: true });
+    const no = mayABuilderStart({ ...plan(tasks, { load: 5.6, busy }), task: "a" });
     expect(no.ok).toBe(false);
     expect(no.why).toContain("70%");
   });
 
-  it("never for a task below it: the refusal names the task above that is not full and says split it or write its «full»", () => {
-    const no = mayABuilderStart({ ...plan(tasks), task: "c" });
+  it("never for a task below it: the refusal names the task above that does not pass, what it counted, and says split it", () => {
+    const no = mayABuilderStart({ ...plan(tasks, { busy }), task: "c" });
     expect(no.ok).toBe(false);
     expect(no.why).toContain("«b»");
+    expect(no.why).toContain("«a» (1): busy: PR #3600 in check");
+    expect(no.why).toContain("«b» (2): not busy");
     expect(no.why).toMatch(/split/i);
     expect(no.why).toContain("«full»");
   });
 
   it("for a lower task once every task above it passes the turn on, the load allowing", () => {
-    const all = [t("a", { status: "blocked" }), t("b", { full: { why: WHY, at: ago(1) } }), t("c"), t("d")];
-    expect(mayABuilderStart({ ...plan(all, { load: 7.9 }), task: "c" })).toEqual({ ok: true });
+    const all = [t("a", { status: "blocked" }), t("b"), t("c"), t("d")];
+    expect(mayABuilderStart({ ...plan(all, { load: 7.9, busy: { b: BUSY } }), task: "c" })).toEqual({ ok: true });
     expect(mayABuilderStart({ ...plan(all), task: "d" }).ok).toBe(false);
   });
 
