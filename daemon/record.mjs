@@ -3,7 +3,7 @@
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
 import { openAsks, askText } from './asks.mjs'
-import { prRef, MIGRATION } from './steps.mjs'
+import { prRef } from './steps.mjs'
 import { fullNow } from './the-turn.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -181,13 +181,11 @@ export function runSince(runs, tasks, now) {
 export const currentJoined = (ns, of, since) => (ns ?? []).filter(n => { const p = of(n); return !(p?.merged && !(Date.parse(p.mergedAt ?? '') >= since)) })
 
 // ---- The plan check reads the record of a hold ----
-/** Why the lead holds the merge of PR n, from the record: a merge job armed for it (procs: command lines of this box), an open
- *  migration step of its task (liveSteps: the daemon's steps of that task, in the order of task.steps), or a fresh «full» that names it. null: none. */
+/** Why the lead holds the merge of PR n, from the record: a merge job armed for it (procs: command lines of this box), or a fresh
+ *  «full» of its task that names it. null: none. An unapplied migration is no reason by itself: a migration is applied after its merge. */
 export function heldWhy({ n, task, liveSteps = [], procs = [], now = Date.now() }) {
   const job = procs.find(c => new RegExp('(merge-with-the-lock\\.sh|scripts/merge|arm-[\\w-]*)\\s*#?' + n + '\\b|arm-' + n + '\\b').test(c))
   if (job) return 'armed: ' + job.trim().split(/\s+/).find(w => /merge|arm/.test(w))?.split('/').pop()
-  const mig = (task?.steps ?? []).find((s, i) => s.migration && MIGRATION.test(String(s.migration)) && !liveSteps[i]?.done)
-  if (mig) return 'its migration ' + mig.migration + ' is not applied'
   if (task?.full && fullNow(task, now) && new RegExp('#' + n + '\\b').test(task.full.why)) return task.full.why
   return null
 }

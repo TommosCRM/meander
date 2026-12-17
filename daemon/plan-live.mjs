@@ -32,7 +32,7 @@ const pre = tasks.filter(t => approved.includes(t.id) && (t.status !== 'done' ||
 // A PR joins its task by itself (a «Task: <id>» line, the id in the title or body, a branch in the task's trees); a join is kept in joined.json, so a merged PR stays with its task.
 const joinedFile = joinPath(STATE, 'joined.json')
 const joined = readJson(joinedFile, {})
-const FIELDS = 'number state isDraft mergedAt baseRefName mergeCommit{oid} commits(last:1){nodes{commit{committedDate checkSuites(first:30){nodes{checkRuns(first:10){nodes{name status conclusion startedAt}}}}}}}'
+const FIELDS = 'number state isDraft mergedAt baseRefName mergeCommit{oid} commits(last:1){nodes{commit{committedDate messageHeadline checkSuites(first:30){nodes{checkRuns(first:10){nodes{name status conclusion startedAt}}}}}}}'
 // Every PR a task names (its prs, the PRs joined to it, the PR of each step) is checked at the edge: only a number of this repo reaches the query, so one wrong entry never breaks the read of the others.
 const refsOf = t => [...(t.prs ?? []), ...(joined[t.id] ?? []), ...(t.steps ?? []).map(s => s.pr).filter(x => x != null)]
 const numsOf = ts => [...new Set(ts.flatMap(refsOf).map(x => prRef(x, C.repo).n).filter(Boolean))]
@@ -88,7 +88,9 @@ const of = n => {
   // GitHub keeps no order of runs by itself: the newest of a name is the one that stands.
   const last = name => runs.filter(r => r.name === name).sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null
   const isLive = !!p.mergedAt && deploys.some(d => d.conclusion === 'success' && Date.parse(d.createdAt) >= Date.parse(p.mergedAt) - 5000)
-  const lastAt = Date.parse(p.commits?.nodes?.[0]?.commit?.committedDate ?? '')
+  // A merge of main into the branch (GitHub's «Update branch») is no work of a builder: it proves no delivery.
+  const head = p.commits?.nodes?.[0]?.commit
+  const lastAt = /^Merge (branch|remote-tracking branch|pull request)\b/.test(head?.messageHeadline ?? '') ? NaN : Date.parse(head?.committedDate ?? '')
   return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, check: last('check'), review: last('review') }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
@@ -171,16 +173,17 @@ for (const t of live) {
   const openNs = ps.filter(p => p.state === 'OPEN' && !p.draft).map(p => p.n)
   const seen = seenAll[t.id] ?? {}
   const workers = { task: t.id, builder: builders.get(t.id) ?? (at.has('сборщик') ? seen.builder?.at ?? Date.now() : null), front: frontBuilders.get(t.id) ?? (at.has('фронт') ? seen.front?.at ?? Date.now() : null), open: openNs, seen, prs: ps.map(p => ({ n: p.n, merged: p.merged, lastAt: p.lastAt })) }
-  for (const s of own) {
-    if (s.pr || !isWorker(s.by)) continue
-    const k = s.by, peer = k !== 'builder' && k !== 'front'
-    const since = peer ? (openNs.length ? Date.now() : null) : k === 'front' ? workers.front : workers.builder
-    if (since != null && !seen[k]) { seen[k] = { at: since }; seenChanged = true }
-    if (peer && openNs.length) { const all = [...new Set([...(seen[k].prs ?? []), ...openNs])]; if (all.length !== (seen[k].prs ?? []).length) { seen[k].prs = all; seenChanged = true } }
-  }
-  if (Object.keys(seen).length) seenAll[t.id] = seen
   const judged = t.status === 'running' && !paused.includes(t.id)
   const { steps, proved } = proveSteps({ own, by, ctx, sticky, at, status: t.status, workers, judged })
+  // The worker seen now works the first worker's step not done: that step (by its label) keeps when its latest worker began, and a peer's PRs.
+  const inHand = own.find((s, i) => !s.pr && isWorker(s.by) && !steps[i].done)
+  if (inHand) {
+    const k = inHand.by, peer = k !== 'builder' && k !== 'front', key = inHand.label
+    const since = peer ? (openNs.length ? Date.now() : null) : k === 'front' ? workers.front : workers.builder
+    if (since != null && (!seen[key] || (!peer && since > seen[key].at))) { seen[key] = { ...(seen[key] ?? {}), at: peer && seen[key] ? seen[key].at : since }; seenChanged = true }
+    if (peer && openNs.length) { const all = [...new Set([...(seen[key].prs ?? []), ...openNs])]; if (all.length !== (seen[key].prs ?? []).length) { seen[key].prs = all; seenChanged = true } }
+  }
+  if (Object.keys(seen).length) seenAll[t.id] = seen
   for (const k of proved) { sticky.add(k); provenChanged = true }
   for (const s of steps) if (s.unread && s.why) unreadWhy.add(s.why)
   // «Ждёт» is computed from the record: the first unproven step of a running task decides the line; a hand-written «left» is never read.

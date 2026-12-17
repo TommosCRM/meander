@@ -38,10 +38,16 @@ export function ownerOf(p, where) {
  * 999: the processes of no task). The lowest goes first: the processes of no task, then the lowest task up; task one never.
  * stopped: [{task}] already paused. cpuOf(x): its processes' share of a core in %; one under half a core frees nothing and is passed.
  */
-export function pickToPause({ running, stopped = [], cpuOf }) {
+export function pickToPause({ running, stopped = [], cpuOf, lockedOf = () => false }) {
   const c = [...running].filter(x => x.i > 0 && x.ps?.length && !stopped.some(s => s.task === x.t.id)).sort((a, b) => b.i - a.i)
-  return c.find(x => cpuOf(x) >= 50) ?? null
+  return c.find(x => cpuOf(x) >= 50 && !lockedOf(x)) ?? null
 }
+
+// The locks the whole box waits on: the full gate's (scripts/gate) and the review's mirror (review-before-push). A frozen holder
+// would stall every session, task one first: a group that holds one is never frozen.
+export const BOX_LOCK = /\/the-full-gate\.lock$|\/mirror\.lock$/
+/** fds: the targets of the open files of a process group (readlink of /proc/<pid>/fd/*). */
+export const holdsABoxLock = fds => fds.some(f => BOX_LOCK.test(String(f)))
 
 /** The worktrees a builder's brief names (its first line): the folders right beside the repository, not the repository itself. */
 export function briefPathsOf(first, repoDir) {

@@ -6,7 +6,9 @@ import { readFileSync, writeFileSync, readdirSync, readlinkSync, existsSync } fr
 import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import { theTurn } from './the-turn.mjs'
-import { ownerOf, pickToPause, looseProcs } from './the-pause.mjs'
+import { ownerOf, pickToPause, looseProcs, holdsABoxLock } from './the-pause.mjs'
+// MEANDER_CORES_DRY=1: a dry run that freezes and frees nothing (for a look at what it would do; cores.json says «dry»).
+const DRY = process.env.MEANDER_CORES_DRY === '1'
 // The settings of this box (~/.config/meander/config.json, or MEANDER_CONFIG); the plan's folder of Tommos when there is none.
 let C = {}; try { C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? os.homedir() + '/.config/meander/config.json', 'utf8')) } catch {}
 const DIR = C.planDir ?? '/home/claude/projects/the-crm/inbox/plan', OUT = DIR + '/cores.json'
@@ -29,9 +31,12 @@ const worktrees = () => {
 }
 const whereNow = () => { try { return JSON.parse(readFileSync(STATE + '/where.json', 'utf8')) } catch { return {} } }
 // The command lines of a process and its parents, up to 12: a script of the lead names its PR there («merge-with-the-lock.sh 3750»).
-const chainOf = (pid) => { const chain = [], cwds = []; let p = pid
-  for (let k = 0; k < 12 && p > 1; k++) { try { chain.push(readFileSync('/proc/' + p + '/cmdline', 'utf8').replace(/\0/g, ' ').trim()); if (k) { try { cwds.push(readlinkSync('/proc/' + p + '/cwd')) } catch {} } p = Number(readFileSync('/proc/' + p + '/status', 'utf8').match(/^PPid:\s+(\d+)/m)?.[1] ?? 0) } catch { break } }
-  return { chain, cwds } }
+const chainOf = (pid) => { const chain = [], cwds = [], pids = []; let p = pid
+  for (let k = 0; k < 12 && p > 1; k++) { try { chain.push(readFileSync('/proc/' + p + '/cmdline', 'utf8').replace(/\0/g, ' ').trim()); pids.push(p); if (k) { try { cwds.push(readlinkSync('/proc/' + p + '/cwd')) } catch {} } p = Number(readFileSync('/proc/' + p + '/status', 'utf8').match(/^PPid:\s+(\d+)/m)?.[1] ?? 0) } catch { break } }
+  return { chain, cwds, pids } }
+// A group holds a lock of the box when a process of it or of its parents has the gate's or the mirror's lock open.
+const fdsOf = (pid) => { try { return readdirSync('/proc/' + pid + '/fd').map(f => { try { return readlinkSync('/proc/' + pid + '/fd/' + f) } catch { return '' } }) } catch { return [] } }
+const lockedOf = (x) => holdsABoxLock([...new Set(x.ps.flatMap(p => p.pids ?? [p.pid]))].flatMap(fdsOf))
 const procs = () => readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8').replace(/\0/g, ' '); if (!HEAVY.test(a)) return []
   const st = readFileSync('/proc/' + p + '/status', 'utf8'); if (!/^Uid:\s+1000\b/m.test(st)) return []; const ppid = Number(st.match(/^PPid:\s+(\d+)/m)?.[1] ?? 0); let parent = ''; try { parent = readFileSync('/proc/' + ppid + '/cmdline', 'utf8').replace(/\0/g, ' ') } catch {}
   return [{ pid: Number(p), cwd: readlinkSync('/proc/' + p + '/cwd'), cmd: a.slice(0, 100), ...chainOf(Number(p)) }] } catch { return [] } })
@@ -49,6 +54,7 @@ let lastTurn = '', lastRead = null
 const BASE = '/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice'
 const cgOf = (task) => BASE + '/tommos-pause-' + task.replace(/[^a-z0-9-]/gi, '')
 const signal = (pids, sig, task) => {
+  if (DRY) return
   const cg = cgOf(task)
   try { execFileSync('mkdir', ['-p', cg]) } catch {}
   if (sig === 'SIGSTOP') { for (const pid of pids) { try { writeFileSync(cg + '/cgroup.procs', String(pid)) } catch {} } try { writeFileSync(cg + '/cgroup.freeze', '1') } catch {} }
@@ -79,7 +85,7 @@ setInterval(() => {
     const cpuOf = x => { try { return Number(execFileSync('ps', ['-o', 'pcpu=', '-p', x.ps.map(p => p.pid).join(',')], { encoding: 'utf8' }).split('\n').reduce((a, b) => a + (Number(b) || 0), 0)) } catch { return 0 } }
     // The lowest first: the processes of no task, then the lowest task up; task one never (Yura, 16 Dec 13:25). The first task of
     // the turn is no exception: on 17 Dec 13:45 that rule kept a lower task running and paused the third.
-    const low = pickToPause({ running, stopped: state.stopped, cpuOf })
+    const low = pickToPause({ running, stopped: state.stopped, cpuOf, lockedOf })
     if (low) { signal(low.ps.map(p => p.pid), 'SIGSTOP', low.t.id); state.stopped.push({ task: low.t.id, title: low.t.title, since: hm(), pids: low.ps.map(p => p.pid) }); say('пауза «' + low.t.title + '»: ядра заняты на ' + Math.round(busy3 * 100) + '% три минуты'); lastAct = Date.now() }
   }
   // Free the highest stood one: more than half of the cores free for a minute.
@@ -89,7 +95,7 @@ setInterval(() => {
   }
   // Out of turn: a task below the turn has its heavy processes frozen at once, whatever the cores; back when its turn comes.
   if (got && turn.join(' ') !== lastTurn) { if (lastTurn) say('очередь: ' + turn.length + (read.first ? ' (до «' + read.first + '»)' : '')); lastTurn = turn.join(' ') }
-  if (got) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: стоит, пока выше идут задачи') }
+  if (got) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id) || lockedOf(x)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: стоит, пока выше идут задачи') }
   if (got) for (const s of [...state.stopped]) if (s.why === 'order' && inTurn.has(s.task)) { signal(s.pids, 'SIGCONT', s.task); state.stopped = state.stopped.filter(x => x !== s); say('очередь пришла: «' + s.title + '»') }
   // A paused task stays paused: a heavy process it starts after the pause joins its frozen cgroup.
   for (const s of state.stopped) { const t = tasks.find(x => x.id === s.task); if (!t) continue; const fresh = heavyOf(t).map(p => p.pid).filter(pid => !s.pids.includes(pid)); if (fresh.length) { signal(fresh, 'SIGSTOP', s.task); s.pids.push(...fresh) } }
@@ -98,5 +104,5 @@ setInterval(() => {
   else if (busy3 > 0.8) verdict = 'заняты больше 80%: следующую не начинаю'
   else if (busy1 < 0.5) verdict = 'свободно больше половины: можно начать следующую'
   const [l1] = readFileSync('/proc/loadavg', 'utf8').split(' ')
-  writeFileSync(OUT, JSON.stringify({ at: new Date().toISOString(), busy1: Math.round(busy1 * 100), busy3: Math.round(busy3 * 100), load: Number(l1), cores: os.cpus().length, verdict, turn, width: turn.length, first: read.first, running: running.map(x => ({ task: x.t.id, n: x.ps.length, ...(x.i === 999 ? { procs: looseProcs(x.ps) } : {}) })), stopped: state.stopped, log: state.log }))
+  writeFileSync(OUT, JSON.stringify({ at: new Date().toISOString(), ...(DRY ? { dry: true } : {}), busy1: Math.round(busy1 * 100), busy3: Math.round(busy3 * 100), load: Number(l1), cores: os.cpus().length, verdict, turn, width: turn.length, first: read.first, running: running.map(x => ({ task: x.t.id, n: x.ps.length, ...(x.i === 999 ? { procs: looseProcs(x.ps) } : {}) })), stopped: state.stopped, log: state.log }))
 }, 5000)

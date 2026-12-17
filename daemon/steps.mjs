@@ -47,12 +47,14 @@ const hmOf = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/
  * Delivered: a builder or the front stopped, and a PR of the task has a commit after it began; a peer: every PR it worked is merged.
  */
 export function workerProof(by, w) {
+  w = w ?? {}
   const peer = by !== 'builder' && by !== 'front'
   const live = peer ? ((w.open ?? []).length ? { pr: w.open[0] } : null)
     : by === 'front' ? (w.front != null ? { since: w.front } : null)
     : (w.builder ?? w.front) != null ? { since: w.builder ?? w.front } : null
   if (live) return { live }
-  const seen = w.seen?.[by]
+  // seen is kept per step (its label): a worker seen on one step proves nothing of another.
+  const seen = w.seen?.[w.label ?? by]
   const prs = w.prs ?? []
   if (seen && peer && (seen.prs ?? []).length && seen.prs.every(n => prs.find(p => p.n === n)?.merged)) return { proof: true }
   if (seen && !peer && prs.some(p => Number(p.lastAt) > seen.at)) return { proof: true }
@@ -105,13 +107,14 @@ export function proveSteps({ own, by, ctx, sticky, at, status, workers, judged =
     const ref = s.pr ? prRef(s.pr, ctx.repo ?? '') : null
     const p = ref?.n ? by.get(ref.n) ?? null : null
     const key = stepKey(s)
-    const worker = !s.pr && isWorker(s.by) ? workerProof(s.by, workers ?? { task: '', open: [], seen: {}, prs: [] }) : null
+    const worker = !s.pr && isWorker(s.by) ? workerProof(s.by, { task: '', open: [], seen: {}, prs: [], ...(workers ?? {}), label: s.label }) : null
     const proof = worker ? (worker.proof === true) : proofOf(s, ctx, p, ref)
-    const byRecord = proof === true && s.by !== 'yuri'
+    // A worker's proof is read anew each time and never kept in proven.json: its key names no task, and two tasks may have a step «Сборка».
+    const byRecord = proof === true && s.by !== 'yuri' && !worker
     if (byRecord && !sticky.has(key)) proved.push(key)
     // Done is what the record proves (or Yuri's own step, done by hand). A hand «done» of anyone else is a claim: it counts for nothing, and the step says so (hand).
     // A task that does not work now (on Hold, blocked, new) is not judged: its finished steps are history, not news (defect 7, 17 Dec).
-    const done = proof === true || sticky.has(key) || (s.done === true && (s.by === 'yuri' || !judged))
+    const done = proof === true || (!worker && sticky.has(key)) || (s.done === true && (s.by === 'yuri' || !judged))
     const hand = !done && s.done === true
     // A merged PR whose deploy is not compared yet waits for the next slow read: that is a wait, not a failed read.
     const pending = !done && proof === null && !!p && s.is === 'live' && p.merged
@@ -241,11 +244,13 @@ export async function cached(cache, key, now, read, ttl = 60000) {
   return v
 }
 
-/** The runs of the nightly workflow (gh run list --json createdAt,status,conclusion, newest first) by their date in the zone:
- *  {date: conclusion} for a finished run, {date: status} for one that runs. The newest run of a date stands. */
+/** The runs of the nightly workflow (gh run list --json createdAt,status,conclusion,event) by their date in the zone:
+ *  {date: conclusion} for a finished run, {date: status} for one that runs. The scheduled run of a date stands (a run by hand
+ *  that day, cancelled or not, does not hide the night's result); else the newest. */
 export function nightlyByDate(runs, timeZone = 'Europe/London') {
   const out = {}
-  for (const r of [...(runs ?? [])].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))) {
+  const rank = r => (r.event === 'schedule' ? '1' : '0') + String(r.createdAt)
+  for (const r of [...(runs ?? [])].sort((a, b) => rank(b).localeCompare(rank(a)))) {
     const ms = Date.parse(r.createdAt); if (!Number.isFinite(ms)) continue
     const d = new Date(ms).toLocaleDateString('en-CA', { timeZone })
     if (d in out) continue

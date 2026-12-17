@@ -11,7 +11,7 @@ import * as Pz from "../../daemon/the-pause.mjs";
 // @ts-expect-error plain module
 import * as Rules from "../../check/the-meander-rules.mjs";
 const { proveSteps, hasCondition, readMigrations, nightlyByDate } = S as any;
-const { ownerOf, pickToPause, briefPathsOf, looseProcs } = Pz as any;
+const { ownerOf, pickToPause, briefPathsOf, looseProcs, holdsABoxLock } = Pz as any;
 const { digest } = Rules as any;
 
 // Meander is true by itself (Yura, 17 Dec 2026 11:32 and 13:47): one test per defect of that day, each failed before its fix.
@@ -55,13 +55,22 @@ describe("1. live work is computed from the record, never «?»", () => {
   });
   test("a builder step is done when its builder stopped and a PR of the task has a commit after it began", () => {
     const own = [{ label: "Сборка", by: "builder" }];
-    const seen = { builder: { at: Date.parse("2026-12-17T11:00:00Z") } };
+    const seen = { "Сборка": { at: Date.parse("2026-12-17T11:00:00Z") } };
     expect(go(own, { workers: W({ seen, prs: [{ n: 9, merged: false, lastAt: Date.parse("2026-12-17T11:30:00Z") }] }) }).steps[0].done).toBe(true);
     expect(go(own, { workers: W({ seen, prs: [{ n: 9, merged: true, lastAt: Date.parse("2026-12-16T11:30:00Z") }] }) }).steps[0].done).toBe(false);
   });
   test("a peer's step is done when the PRs it worked are merged", () => {
     const own = [{ label: "Доставка", by: "toyto" }];
-    expect(go(own, { workers: W({ seen: { toyto: { at: 1, prs: [3689] } }, prs: [{ n: 3689, merged: true }] }) }).steps[0].done).toBe(true);
+    expect(go(own, { workers: W({ seen: { "Доставка": { at: 1, prs: [3689] } }, prs: [{ n: 3689, merged: true }] }) }).steps[0].done).toBe(true);
+  });
+  test("a worker's proof is per step: another step of the same worker is not proven by it, and none goes to proven.json", () => {
+    const own = [{ label: "Сборка", by: "builder" }, { label: "Правка после ревью", by: "builder" }];
+    const r = go(own, { workers: W({ seen: { "Сборка": { at: Date.parse("2026-12-17T11:00:00Z") } }, prs: [{ n: 9, merged: false, lastAt: Date.parse("2026-12-17T11:30:00Z") }] }) });
+    expect(r.steps.map((s: any) => s.done)).toEqual([true, false]);
+    expect(r.proved).toEqual([]);
+    // A key some other task proved before proves nothing of a worker's step.
+    const key = S.stepKey(own[0]);
+    expect(go(own, { sticky: new Set([key]), workers: W() }).steps[0].done).toBe(false);
   });
   test("worker steps have a condition; the lead's own bare step has none", () => {
     expect(hasCondition({ label: "x", by: "builder" })).toBe(true);
@@ -144,12 +153,14 @@ describe("3. the nightly run is a condition of the record", () => {
   });
   test("the runs of the nightly workflow by their London date; the newest of a date stands", () => {
     const runs = [
-      { createdAt: "2026-12-18T02:34:43Z", status: "completed", conclusion: "success" },
-      { createdAt: "2026-12-17T17:25:14Z", status: "completed", conclusion: "cancelled" },
-      { createdAt: "2026-12-17T02:34:43Z", status: "completed", conclusion: "failure" },
-      { createdAt: "2026-12-16T02:34:43Z", status: "in_progress", conclusion: null },
+      { createdAt: "2026-12-18T02:34:43Z", status: "completed", conclusion: "success", event: "schedule" },
+      { createdAt: "2026-12-17T17:25:14Z", status: "completed", conclusion: "cancelled", event: "workflow_dispatch" },
+      { createdAt: "2026-12-17T02:34:43Z", status: "completed", conclusion: "failure", event: "schedule" },
+      { createdAt: "2026-12-16T02:34:43Z", status: "in_progress", conclusion: null, event: "schedule" },
+      { createdAt: "2026-12-15T17:25:14Z", status: "completed", conclusion: "success", event: "workflow_dispatch" },
     ];
-    expect(nightlyByDate(runs, "Europe/London")).toEqual({ "2026-12-18": "success", "2026-12-17": "cancelled", "2026-12-16": "in_progress" });
+    // The scheduled run of a date stands; a run by hand that day stands only when there is no scheduled one.
+    expect(nightlyByDate(runs, "Europe/London")).toEqual({ "2026-12-18": "success", "2026-12-17": "failure", "2026-12-16": "in_progress", "2026-12-15": "success" });
   });
 });
 
@@ -162,6 +173,11 @@ describe("4. the CPU guard pauses the lowest first and names what has no task", 
     expect(pickToPause({ running: [x("one", 0)], stopped: [], cpuOf: () => 100 })).toBe(null);
     // A task that takes less than half a core frees nothing: the next one up is taken.
     expect(pickToPause({ running, stopped: [], cpuOf: (r: any) => (r.t.id === "no-task" ? 10 : 100) })?.t.id).toBe("microsoft-sign-in-holds");
+    // A group that holds the box's gate lock or the review's mirror lock is never frozen: every session waits on it.
+    expect(pickToPause({ running, stopped: [], cpuOf: () => 100, lockedOf: (r: any) => r.t.id === "no-task" })?.t.id).toBe("microsoft-sign-in-holds");
+    expect(holdsABoxLock(["/home/u/.cache/the-crm/the-full-gate.lock", "pipe:[1]"])).toBe(true);
+    expect(holdsABoxLock(["/var/tmp/x/state/mirror.lock"])).toBe(true);
+    expect(holdsABoxLock(["/dev/null", "socket:[2]"])).toBe(false);
   });
   test("a process belongs to the task of its worktree, of its builder's brief, or of the PR its script names", () => {
     const where = { tasks: [{ id: "s", dirs: ["/w/wt-settings"] }], dirs: { "/w/wt-ms": "ms" }, prs: { 3750: "subject" }, branches: { "a-branch": "b" }, worktrees: new Map([["a-branch", "/w/wt-b"]]) };
@@ -187,7 +203,8 @@ describe("4. the CPU guard pauses the lowest first and names what has no task", 
 describe("5. the plan check says only what is true now", () => {
   test("a PR whose merge the lead holds for a reason in the record is no «merge it now»", () => {
     const task = { id: "s", steps: [{ label: "#3750 слит", pr: 3750, is: "merged" }, { label: "Миграция", migration: "20261230220000" }] };
-    expect(R.heldWhy({ n: 3750, task, liveSteps: [{ done: false }, { done: false }], procs: [], now: NOW })).toContain("20261230220000");
+    // A migration is applied after its merge: an unapplied one alone is no reason to hold the merge.
+    expect(R.heldWhy({ n: 3750, task, liveSteps: [{ done: false }, { done: false }], procs: [], now: NOW })).toBe(null);
     expect(R.heldWhy({ n: 3750, task: { id: "s", steps: [] }, liveSteps: [], procs: ["bash merge-with-the-lock.sh 3750 abc"], now: NOW })).toContain("merge-with-the-lock");
     const full = { why: "Слияние #3750 и миграцию делает сам лид", at: new Date(NOW - 60000).toISOString() };
     expect(R.heldWhy({ n: 3750, task: { id: "s", steps: [], full }, liveSteps: [], procs: [], now: NOW })).toContain("#3750");
