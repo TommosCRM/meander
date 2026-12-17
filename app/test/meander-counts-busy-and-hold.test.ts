@@ -41,7 +41,11 @@ describe("busy is counted from the record", () => {
     const busy = busyOf(fs, ["top", "lower"]);
     expect(busy.top.map((r: any) => r.kind)).toEqual(["builder"]);
     expect(busySaid(busy.top)).toMatch(/^busy: builder a1b2c3d4… since \d\d:\d\d$/);
-    expect(mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "lower" })).toEqual({ ok: true });
+    // 17 Dec 23:05: one builder alone opens no turn below it (five tasks ran with one builder each); a second hand goes to «top».
+    const below = mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "lower" });
+    expect(below.ok).toBe(false);
+    expect(below.why).toContain("one builder opens no turn below it");
+    expect(mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "top" })).toEqual({ ok: true });
   });
 
   it("an open PR of the task whose gates run makes it busy; a deploy of its merged PR in progress too; a merge job armed for its PR too", () => {
@@ -308,8 +312,11 @@ describe("the plan check says OUT OF TURN only by the count of the hook", () => 
     writeFileSync(join(agents, s, "subagents", "agent-" + id + ".jsonl"), head(task, Date.now() - 60000) + "\n" + last + "\n");
   };
 
-  it("not for a lower task whose task above is busy by a live builder", () => {
-    const said = run((a) => { builder(a, "s1", "a1b2c3d4e5", "top"); builder(a, "s1", "f6e5d4c3b2", "lower"); });
+  it("for a lower task whose task above has one builder only (17 Dec 23:05), and not once the task above has two", () => {
+    const one = run((a) => { builder(a, "s1", "a1b2c3d4e5", "top"); builder(a, "s1", "f6e5d4c3b2", "lower"); });
+    expect(one).toContain("lower: OUT OF TURN");
+    expect(one).toContain("one builder opens no turn below it");
+    const said = run((a) => { builder(a, "s1", "a1b2c3d4e5", "top"); builder(a, "s1", "0a1b2c3d4e", "top"); builder(a, "s1", "f6e5d4c3b2", "lower"); });
     expect(said).not.toContain("lower: OUT OF TURN");
   }, 60000);
 

@@ -11,6 +11,7 @@
 // - A task passes the turn on when it waits for Yura (status «blocked», or its first open step is «by: yuri»), when the record
 //   holds it busy (busy.mjs: a live builder, a PR in check, a deploy in progress, an armed merge job, a nightly date or a mail
 //   not come, a peer named by «full» whose mail from the lead has no answer). A hand mark alone passes nothing on.
+//   One live builder alone passes nothing on either (17 Dec 23:05): two builders or more do (the task is being split).
 // - The turn: the order up to and including the first task that does not pass the turn on.
 // - A builder starts only for a task in the turn; for any task but that first one, only while the 1-minute load is under 70%
 //   of the cores.
@@ -44,7 +45,15 @@ export function countOf(t, now, busy) {
   if (waitsForYura(t)) return { passes: true, said: 'waits for Yura' }
   // Only the record passes the turn on; the hand «full» reaches it only through busy.mjs peerWait, shown by a mail.
   const reasons = busy?.[t.id] ?? []
-  if (reasons.length) return { passes: true, said: busySaid(reasons) }
+  if (reasons.length) {
+    // Yura, 17 Dec 23:05: «сейчас тоже выполняются 5 задач каждое наверное на одном ядре». One builder was a busy reason, so each
+    // task with one builder opened the turn to the next: five tasks, one builder each, the CPU 44% busy (a builder waits for its
+    // model). A task whose only reason is ONE builder opens nothing: the next hand goes to a part of it, or waits for its gates.
+    const builders = reasons.filter((r) => r.kind === 'builder')
+    const hands = builders.reduce((n, r) => n + (r.n ?? 1), 0)
+    if (builders.length === reasons.length && hands < 2) return { passes: false, said: busySaid(reasons) + ' (one builder opens no turn below it)' }
+    return { passes: true, said: busySaid(reasons) }
+  }
   return { passes: false, said: busySaid([]) }
 }
 export const passesTheTurnOn = (t, now, busy = {}) => countOf(t, now, busy).passes

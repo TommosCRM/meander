@@ -49,6 +49,32 @@ describe("a task passes the turn on", () => {
   });
 });
 
+describe("one builder opens no turn below it (Yura, 17 Dec 23:05: five tasks, one builder each)", () => {
+  const ONE = [{ kind: "builder", n: 1, since: NOW, text: "builder a90405c5… since 19:53" }];
+  const TWO = [{ kind: "builder", n: 2, since: NOW, text: "builder a90405c5…, a067f741… since 19:53" }];
+  it("a task whose only busy reason is one builder does not pass the turn on, and the count says why", () => {
+    expect(passesTheTurnOn(t("a"), NOW, { a: ONE })).toBe(false);
+    const p = plan([t("a"), t("b")], { busy: { a: ONE } });
+    const r = mayABuilderStart({ ...p, task: "b" });
+    expect(r.ok).toBe(false);
+    expect(r.why).toContain("one builder opens no turn below it");
+    expect(r.why).toContain("Split «a»");
+  });
+  it("a second builder for that same task may start, whatever the load: it is the first of the turn", () => {
+    const p = plan([t("a"), t("b")], { busy: { a: ONE }, load: 7.9 });
+    expect(mayABuilderStart({ ...p, task: "a" }).ok).toBe(true);
+  });
+  it("two builders pass the turn on, and so does one builder beside a PR in check", () => {
+    expect(passesTheTurnOn(t("a"), NOW, { a: TWO })).toBe(true);
+    expect(passesTheTurnOn(t("a"), NOW, { a: [...ONE, ...BUSY] })).toBe(true);
+    const p = plan([t("a"), t("b")], { busy: { a: TWO } });
+    expect(mayABuilderStart({ ...p, task: "b" }).ok).toBe(true);
+  });
+  it("a builder reason with no count is one builder", () => {
+    expect(passesTheTurnOn(t("a"), NOW, { a: [{ kind: "builder", text: "builder ?" }] })).toBe(false);
+  });
+});
+
 describe("the turn", () => {
   it("is the order minus paused minus done, up to and including the first task that does not pass the turn on", () => {
     const tasks = [t("a", { status: "done" }), t("b", { status: "blocked" }), t("c"), t("p"), t("d"), t("e")];
