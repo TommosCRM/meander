@@ -4,8 +4,9 @@ export type Plan = { tasks: Task[]; approved: string[]; paused: string[]; starte
 export type Act = { text: string; since: string }
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[] }
 export type Stood = { task: string; title: string; since: string }
-export type Cores = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: Stood[]; log: { at: string; text: string }[] }
-export type Live = { at: string; error: string; tasks: { [id: string]: LiveTask }; box?: Cores }
+export type Cores = { at: string; busy1: number; busy3: number; load: number; cores: number; ramAvailMb?: number; psiMemSome?: number | null; freeTurn?: boolean; verdict: string; stopped: Stood[]; log: { at: string; text: string }[] }
+export type Oracle = { at: string; ok: boolean; load: number | null; cores: number; slots: number; slotsBusy: number; gatesRunning?: boolean; error?: string | null }
+export type Live = { at: string; error: string; tasks: { [id: string]: LiveTask }; box?: Cores; oracle?: Oracle }
 
 declare module 'claude-code' {
   interface PluginState {

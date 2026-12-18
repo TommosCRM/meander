@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type {Act, Live, LiveTask, Plan, Step, Task, Cores } from '../types'
+import type { Act, Live, LiveTask, Oracle, Plan, Step, Task, Cores } from '../types'
 
 const PANE = 'the-plan'
 const TITLE = 'План Tommos'
@@ -59,10 +59,16 @@ function liveOf(text: string): Live {
   const tasks: { [id: string]: LiveTask } = {}
   for (const [id, t] of Object.entries(rec(r.tasks))) tasks[id] = { working: rec(t).working === true, now: actsOf(rec(t).now), waits: actsOf(rec(t).waits), steps: stepsOf(rec(t).steps) }
   const b = rec(r.box)
-  const box: Cores | undefined = r.box ? { at: aText(b.at), busy1: Number(b.busy1) || 0, busy3: Number(b.busy3) || 0, load: Number(b.load) || 0, cores: Number(b.cores) || 0, verdict: aText(b.verdict),
+  const box: Cores | undefined = r.box ? { at: aText(b.at), busy1: Number(b.busy1) || 0, busy3: Number(b.busy3) || 0, load: Number(b.load) || 0, cores: Number(b.cores) || 0,
+    ...(typeof b.ramAvailMb === 'number' ? { ramAvailMb: b.ramAvailMb } : {}),
+    ...(typeof b.psiMemSome === 'number' ? { psiMemSome: b.psiMemSome } : {}),
+    ...(typeof b.freeTurn === 'boolean' ? { freeTurn: b.freeTurn } : {}),
+    verdict: aText(b.verdict),
     stopped: Array.isArray(b.stopped) ? b.stopped.map(s => ({ task: aText(rec(s).task), title: aText(rec(s).title), since: aText(rec(s).since) })) : [],
     log: Array.isArray(b.log) ? b.log.map(x => ({ at: aText(rec(x).at), text: aText(rec(x).text) })) : [] } : undefined
-  return { at: aText(r.at), error: r.ok === false ? aText(r.error) || 'GitHub не ответил' : '', tasks, ...(box ? { box } : {}) }
+  const o = rec(r.oracle)
+  const oracle: Oracle | undefined = r.oracle ? { at: aText(o.at), ok: o.ok === true, load: typeof o.load === 'number' ? o.load : null, cores: Number(o.cores) || 4, slots: Number(o.slots) || 2, slotsBusy: Number(o.slotsBusy) || 0, ...(typeof o.gatesRunning === 'boolean' ? { gatesRunning: o.gatesRunning } : {}), ...(typeof o.error === 'string' ? { error: o.error } : {}) } : undefined
+  return { at: aText(r.at), error: r.ok === false ? aText(r.error) || 'GitHub не ответил' : '', tasks, ...(box ? { box } : {}), ...(oracle ? { oracle } : {}) }
 }
 
 /** What a held task waits for: the first «Ждёт: …» line of its «left», or nothing. */
@@ -109,8 +115,16 @@ export const register: Register = on => {
     void look()
     $.clock.every(2000, () => void load())
     $.clock.every(10000, () => void look())
-    // The CPU line reads its own file every 2 s: the cores program writes it every 5 s.
-    $.clock.every(2000, async () => { try { const t = await $.fs.read(DIR + '/cores.json'); const v = liveOf(JSON.stringify({ at: '', tasks: {}, box: JSON.parse(t) })).box; if (v) await update($, live, l => ({ ...l, box: v })) } catch {} })
+    // The CPU/RAM/Oracle lines read their own files every 2 s (written atomically by meander.service v2).
+    $.clock.every(2000, async () => {
+      try {
+        const raw: Record<string, unknown> = { at: '', tasks: {} }
+        try { raw.box = JSON.parse(await $.fs.read(DIR + '/cores.json')) } catch {}
+        try { raw.oracle = JSON.parse(await $.fs.read(DIR + '/oracle.json')) } catch {}
+        const v = liveOf(JSON.stringify(raw))
+        if (v.box || v.oracle) await update($, live, l => ({ ...l, ...(v.box ? { box: v.box } : {}), ...(v.oracle ? { oracle: v.oracle } : {}) }))
+      } catch {}
+    })
     $.clock.every(1000, () => void $.clock.now().then(n => update($, tick, () => n)))
     void $.ui.open({ id: PANE, title: TITLE })
     return next(e)
@@ -258,18 +272,39 @@ export const register: Register = on => {
         {stale && <Text color="red">Живые данные старше минуты.</Text>}
         {l.box && (() => {
           const pct = Math.max(0, Math.min(100, l.box!.busy1))
-          const width = 30, full = Math.round((pct / 100) * width)
-          const ink = pct > 80 ? 'red' : pct < 50 ? 'green' : 'yellow'
+          const width = 24, full = Math.round((pct / 100) * width)
+          const ink = pct > 80 ? 'red' : pct < 55 ? 'green' : 'yellow'
+          const ramFreeGb = typeof l.box!.ramAvailMb === 'number' ? (l.box!.ramAvailMb / 1024).toFixed(1) : null
+          const ramInk = typeof l.box!.ramAvailMb !== 'number' ? undefined : l.box!.ramAvailMb < 8192 ? 'red' : l.box!.ramAvailMb < 16384 ? 'yellow' : 'green'
+          return (
+            <Box flexDirection="column">
+              <Text>
+                <Text bold>{'Hetzner: '}</Text>
+                <Text color={ink}>{'█'.repeat(full)}</Text>
+                <Text dimColor>{'░'.repeat(width - full)}</Text>
+                <Text color={ink}>{' ' + pct + '% '}</Text>
+                <Text dimColor>{'(' + l.box!.load + '/' + l.box!.cores + 'c)'}</Text>
+                {ramFreeGb !== null && <Text color={ramInk}>{'  RAM free ' + ramFreeGb + 'G'}</Text>}
+              </Text>
+              {l.box!.verdict !== '' && <Text dimColor>{l.box!.verdict}</Text>}
+            </Box>
+          )
+        })()}
+        {l.oracle && (() => {
+          const o = l.oracle!
+          const pct = o.ok && o.load !== null ? Math.max(0, Math.min(100, Math.round((o.load / Math.max(1, o.cores)) * 100))) : 0
+          const width = 24, full = Math.round((pct / 100) * width)
+          const ink = !o.ok ? 'red' : o.gatesRunning ? 'yellow' : pct > 80 ? 'red' : pct < 55 ? 'green' : 'yellow'
           return (
             <Text>
-              <Text bold>{'CPU: '}</Text>
-              <Text color={ink}>{'█'.repeat(full)}</Text>
-              <Text dimColor>{'░'.repeat(width - full)}</Text>
-              <Text color={ink}>{' ' + pct + '%'}</Text>
+              <Text bold>{'Oracle:  '}</Text>
+              <Text color={ink}>{o.ok ? '█'.repeat(full) : '░'.repeat(width)}</Text>
+              <Text dimColor>{o.ok ? '░'.repeat(width - full) : ''}</Text>
+              <Text color={ink}>{!o.ok ? ' offline' : o.gatesRunning ? ' gates' : ' ' + o.load + '/' + o.cores + 'c'}</Text>
             </Text>
           )
         })()}
-        {l.box && <Text> </Text>}
+        {(l.box || l.oracle) && <Text> </Text>}
         <Text bold>Утверждено ({ok.length})</Text>
         {ok.length === 0 && <Text dimColor>Пока ничего. Нажмите задачу, потом «Утвердить».</Text>}
         {ok.map(id => row(byId.get(id)!))}
