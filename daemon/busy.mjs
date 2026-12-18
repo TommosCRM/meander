@@ -43,7 +43,7 @@ export function busyReasons({ builder = null, ps = [], deploys = [], procs = [],
   // The step in hand waits for something the record will show: a nightly run of a date, a mail not come yet.
   for (const w of waits ?? []) out.push({ kind: 'waits', text: 'waits for ' + w })
   if (peer) out.push(peer)
-  if (builder) out.push({ kind: 'builder', n: [...(builder.agents ?? [])].length || 1, since: builder.from, text: 'builder ' + ([...(builder.agents ?? [])].map(shortAgent).join(', ') || '?') + ' since ' + hm(builder.from) })
+  if (builder) out.push({ kind: 'builder', n: new Set([...(builder.agents ?? [])].map(shortAgent)).size || 1, since: builder.from, text: 'builder ' + ([...(builder.agents ?? [])].map(shortAgent).join(', ') || '?') + ' since ' + hm(builder.from) })
   for (const p of ps ?? []) {
     if (p.state === 'OPEN' && !p.draft) {
       const g = [['check', p.check], ['review', p.review]].filter(([, r]) => inProgress(r))

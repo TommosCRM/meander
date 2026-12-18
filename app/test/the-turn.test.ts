@@ -70,6 +70,11 @@ describe("one builder opens no turn below it (Yura, 17 Dec 23:05: five tasks, on
     const p = plan([t("a"), t("b")], { busy: { a: TWO } });
     expect(mayABuilderStart({ ...p, task: "b" }).ok).toBe(true);
   });
+  it("one agent seen twice (resumed) is one builder: it opens no turn (18 Dec 00:51)", async () => {
+    const { busyReasons } = await import("../../daemon/busy.mjs");
+    const reasons = busyReasons({ builder: { from: NOW, agents: ["a6df11b325a68d79c", "a6df11b325a68d79c-2"] } });
+    expect(passesTheTurnOn(t("a"), NOW, { a: reasons })).toBe(false);
+  });
   it("a builder reason with no count is one builder", () => {
     expect(passesTheTurnOn(t("a"), NOW, { a: [{ kind: "builder", text: "builder ?" }] })).toBe(false);
   });
