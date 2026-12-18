@@ -41,7 +41,7 @@ export const fullNow = (t, now) => {
 const recordNow = (now) => { const r = readBusyRecord(busyFileOf(), now, 120000); return r.busy ?? {} }
 
 /** What the turn counted for a task: «waits for Yura», the record's busy reasons, the peer wait, or «not busy». */
-export function countOf(t, now, busy) {
+export function countOf(t, now, busy, free = false) {
   if (waitsForYura(t)) return { passes: true, said: 'waits for Yura' }
   // Only the record passes the turn on; the hand «full» reaches it only through busy.mjs peerWait, shown by a mail.
   const reasons = busy?.[t.id] ?? []
@@ -51,18 +51,22 @@ export function countOf(t, now, busy) {
     // model). A task whose only reason is ONE builder opens nothing: the next hand goes to a part of it, or waits for its gates.
     const builders = reasons.filter((r) => r.kind === 'builder')
     const hands = builders.reduce((n, r) => n + (r.n ?? 1), 0)
-    if (builders.length === reasons.length && hands < 2) return { passes: false, said: busySaid(reasons) + ' (one builder opens no turn below it)' }
+    // Yura, 18 Dec 07:42: «почему у тебя 12 задач и процессор не нагружен?». One builder holding the turn shut left the cores idle
+    // while task one was a one-hand job. One builder opens the turn below it while the cores are free (the 1-minute load under
+    // FREE_SHARE of them); under load it opens nothing, as on 17 Dec 23:05.
+    if (builders.length === reasons.length && hands < 2 && !free) return { passes: false, said: busySaid(reasons) + ' (one builder opens no turn below it while the cores are busy)' }
     return { passes: true, said: busySaid(reasons) }
   }
   return { passes: false, said: busySaid([]) }
 }
-export const passesTheTurnOn = (t, now, busy = {}) => countOf(t, now, busy).passes
+export const passesTheTurnOn = (t, now, busy = {}, free = false) => countOf(t, now, busy, free).passes
 
-export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy }) {
+export const FREE_SHARE = 0.5
+export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy, free = false }) {
   const count = busy ?? recordNow(now)
   const by = new Map(tasks.map((t) => [t.id, t]))
   const order = approved.filter((id) => by.has(id) && by.get(id).status !== 'done' && !paused.includes(id))
-  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now, count))
+  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now, count, free))
   return { order, first: at < 0 ? null : order[at], turn: at < 0 ? order : order.slice(0, at + 1) }
 }
 
@@ -78,10 +82,11 @@ export function mayABuilderStart({ task, approved = [], paused = [], tasks = [],
   if (paused.includes(task)) return { ok: false, why: `Task «${task}» is on Hold (yuri.json «paused»): no builder until it is started.` }
   if (t.status === 'done') return { ok: false, why: `Task «${task}» is done: no builder.` }
   const count = busy ?? {}
-  const { order, first, turn } = theTurn({ approved, paused, tasks, now, busy: count })
+  const free = Number.isFinite(load) && Number.isFinite(cores) && load < FREE_SHARE * cores
+  const { order, first, turn } = theTurn({ approved, paused, tasks, now, busy: count, free })
   const by = new Map(tasks.map((x) => [x.id, x]))
   const above = order.slice(0, Math.max(0, order.indexOf(task)))
-  const counted = above.map((id) => `«${id}» (${order.indexOf(id) + 1}): ${countOf(by.get(id), now, count).said}`).join('; ')
+  const counted = above.map((id) => `«${id}» (${order.indexOf(id) + 1}): ${countOf(by.get(id), now, count, free).said}`).join('; ')
   if (!turn.includes(task)) {
     // Fail-closed: when the task that stops the turn is not seen busy and its count could not be read, the refusal says why.
     const why = busy == null ? unreadWhy || 'the record of busy could not be read' : unread?.[first]
