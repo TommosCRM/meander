@@ -87,7 +87,7 @@ export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS,
     let m; try { m = fs.mtime(p) } catch { continue }
     if (!(now - m <= Math.max(windowMs, fs.tail ? busyMs : 0))) continue
     let first; try { first = fs.head(p) } catch { continue }
-    const named = agentTasksOf(first).filter(id => ids.includes(id))
+    const named = (retaskOf(p) ?? agentTasksOf(first)).filter(id => ids.includes(id))
     if (!named.length) continue
     let tl = null
     if (fs.tail) { try { tl = fs.tail(p) } catch { tl = null } }
@@ -196,6 +196,19 @@ export function heldWhy({ n, task, liveSteps = [], procs = [], now = Date.now() 
   return null
 }
 
+
+// A builder resumed for another part of a task names its old task in its brief (18 Dec: front's ae839a67 briefed «stripe-invoices»,
+// resumed for «main-invoice-system-screens», reopened the closed task and held the turn). retask.json beside this file says
+// {"<agent id or its first 8+ characters>": ["<task id>", ...]}: the task a builder works now, in the place of its brief's line.
+import { readFileSync as __readRetask } from 'node:fs'
+const __retaskFile = new URL('./retask.json', import.meta.url)
+function retaskOf(p) {
+  let map; try { map = JSON.parse(__readRetask(__retaskFile, 'utf8')) } catch { return null }
+  const agent = String(p).split('/').pop().replace(/\.(jsonl|output)$/, '').replace(/^agent-/, '')
+  for (const [k, v] of Object.entries(map ?? {})) if (k.length >= 8 && agent.startsWith(k.replace(/^agent-/, ''))) return Array.isArray(v) ? v : [v]
+  return null
+}
+
 // ---- 6. The record reopens a task that went on after its doneAt ----
 /** fs: {list(), mtime(p), head(p)}. The builders (any age, written after since) as [{id, start, mtime}]; head may be cached by the caller. */
 export function agentsSince(fs, since, ids) {
@@ -204,7 +217,7 @@ export function agentsSince(fs, since, ids) {
     let m; try { m = fs.mtime(p) } catch { continue }
     if (!(m > since)) continue
     let first; try { first = fs.head(p) } catch { continue }
-    const named = agentTasksOf(first).filter(id => ids.includes(id))
+    const named = (retaskOf(p) ?? agentTasksOf(first)).filter(id => ids.includes(id))
     if (!named.length) continue
     let start = m; try { const ts = Date.parse(JSON.parse(first).timestamp); if (ts) start = ts } catch {}
     for (const id of named) out.push({ id, start, mtime: m })

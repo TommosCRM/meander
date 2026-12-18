@@ -9,8 +9,9 @@ export type Task = { id: string; title: string; status: Status; note: string; so
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[]; line?: string; nag?: boolean };
-export type Box = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: { task: string; title: string; since: string }[] };
-export type Live = { at: string; error: string; tasks: Record<string, LiveTask>; box?: Box };
+export type Box = { at: string; busy1: number; busy3: number; load: number; cores: number; verdict: string; stopped: { task: string; title: string; since: string; why?: string }[] };
+export type Oracle = { at: string; ok: boolean; load: number | null; cores: number; slots: number; slotsBusy: number; gatesRunning?: boolean; error?: string | null };
+export type Live = { at: string; error: string; tasks: Record<string, LiveTask>; box?: Box; oracle?: Oracle };
 
 const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
 const aText = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -51,7 +52,22 @@ export function boxOf(v: unknown): Box | undefined {
   if (!v || typeof v !== "object") return undefined;
   const b = rec(v);
   return { at: aText(b.at), busy1: Number(b.busy1) || 0, busy3: Number(b.busy3) || 0, load: Number(b.load) || 0, cores: Number(b.cores) || 0, verdict: aText(b.verdict),
-    stopped: Array.isArray(b.stopped) ? b.stopped.map((s) => ({ task: aText(rec(s).task), title: aText(rec(s).title), since: aText(rec(s).since) })) : [] };
+    stopped: Array.isArray(b.stopped) ? b.stopped.map((s) => ({ task: aText(rec(s).task), title: aText(rec(s).title), since: aText(rec(s).since), ...(typeof rec(s).why === "string" ? { why: aText(rec(s).why) } : {}) })) : [] };
+}
+/** Oracle, the second server (Yura 18 Dec 20:52; integrated directly in Meander v2). */
+export function oracleOf(v: unknown): Oracle | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = rec(v);
+  return {
+    at: aText(o.at),
+    ok: o.ok === true,
+    load: typeof o.load === "number" ? o.load : null,
+    cores: Number(o.cores) || 4,
+    slots: Number(o.slots) || 1,
+    slotsBusy: Number(o.slotsBusy) || 0,
+    ...(typeof o.gatesRunning === "boolean" ? { gatesRunning: o.gatesRunning } : {}),
+    ...(typeof o.error === "string" ? { error: o.error } : {}),
+  };
 }
 export function liveOf(text: string): Live {
   const r = rec(JSON.parse(text));

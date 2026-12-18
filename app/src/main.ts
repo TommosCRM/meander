@@ -1,45 +1,79 @@
 /**
- * The service: builds the pages, runs the loops, sends the pushes, listens on 127.0.0.1:9350 behind a proxy that serves the
- * config's origin. Secrets live in secrets/ only (mode 0600): the VAPID keys and the app's state.
+ * Meander v2 daemon — single lightweight process replacing separate meander.service + meander-cores.service.
+ *
+ * Loops (none block HTTP/SSE):
+ *   - 2s:  plan mtime sync + native Hetzner /proc metrics + expired lease/slot reaper
+ *   - 5s:  anti-thrash Resource Governor (hysteresis + RAM/PSI + cooldowns; atomic legacy cores.json mirror)
+ *   - 15s: Oracle SSH probe (host_metrics + facts honesty + atomic legacy oracle.json mirror)
+ *   - 15s: top Hetzner memory/swap hogs scan
+ *   - 15s: GitHub/record live sync via repo's own daemon/plan-live.mjs (25s timeout)
+ *   - 60s: PR merge conflict check via GitHub GraphQL (explicit facts honesty)
+ *
+ * Secrets (state.json passkeys/sessions/push, vapid.json, agent.token) stay in app/secrets/ (0700/0600).
+ * SQLite database (meander.sqlite, WAL) lives in C.stateDir (~/.local/state/meander) alongside busy.json/where.json.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, cpSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import os from "node:os";
 import * as webpush from "web-push";
 import { theApp } from "./server";
 import { theConfig } from "./config";
+import type { MemHog } from "./db";
+import {
+  decideGovernor, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
+  scanHeavyProcessesForTask, scanTopMemoryHogs, type GovernorCandidate, type PressureState, type StoppedEntry,
+} from "./governor";
 import type { APush } from "./push-rule";
+import { theTurn } from "../../daemon/the-turn.mjs";
+import { holdsABoxLock, looseProcs, ownerOf } from "../../daemon/the-pause.mjs";
 
-const ROOT = join(import.meta.dir, "..");
-const SECRETS = join(ROOT, "secrets");
+const APP_ROOT = join(import.meta.dir, "..");
+const REPO_ROOT = join(APP_ROOT, "..");
+const SECRETS = process.env.STATE_DIR ?? join(APP_ROOT, "secrets");
 const C = theConfig();
 const PLAN = process.env.PLAN_DIR ?? C.planDir;
+const DATA_DIR = process.env.MEANDER_DATA_DIR ?? C.stateDir ?? SECRETS;
+const REPO_DIR = C.repoDir ?? "/home/claude/projects/the-crm";
 const ORIGIN = process.env.ORIGIN ?? C.origin;
 const RP_ID = process.env.RP_ID ?? C.rpId;
 const PORT = Number(process.env.PORT ?? 9350);
-const STATE = process.env.STATE_DIR ?? SECRETS;
-mkdirSync(SECRETS, { recursive: true, mode: 0o700 });
+const DRY_GOVERNOR = process.env.MEANDER_CORES_DRY === "1";
+const CORES_FILE = join(PLAN, "cores.json");
+const ORACLE_FILE = join(PLAN, "oracle.json");
+const CGROUP_BASE = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice";
 
-// The pages, built once at the start: two HTML entry points, and the files a phone installs the app by.
-const DIST = join(ROOT, "dist");
+mkdirSync(SECRETS, { recursive: true, mode: 0o700 });
+mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+
+function writeAtomic(file: string, content: string) {
+  const tmp = file + ".v2.tmp";
+  writeFileSync(tmp, content);
+  renameSync(tmp, file);
+}
+
+// Build frontend bundle once at startup
+const DIST = join(APP_ROOT, "dist");
 rmSync(DIST, { recursive: true, force: true });
-const built = await Bun.build({ entrypoints: [join(ROOT, "web/app.html"), join(ROOT, "web/signin.html")], outdir: DIST, minify: true });
-if (!built.success) { console.error(built.logs.join("\n")); process.exit(1); }
-cpSync(join(ROOT, "web/static"), DIST, { recursive: true });
-// The manifest and the home-screen icon are the server's own files, not the bundle's: their lines join each page after the build.
+const built = await Bun.build({ entrypoints: [join(APP_ROOT, "web/app.html"), join(APP_ROOT, "web/signin.html")], outdir: DIST, minify: true });
+if (!built.success) {
+  console.error(built.logs.join("\n"));
+  process.exit(1);
+}
+cpSync(join(APP_ROOT, "web/static"), DIST, { recursive: true });
 for (const page of ["app.html", "signin.html"]) {
   const f = join(DIST, page);
   writeFileSync(f, readFileSync(f, "utf8").replace("</head>", '<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icons/icon-180.png"></head>'));
 }
-// What the sign-in page needs to load is open: its own files, the manifest, the service worker, the icons.
 const signin = readFileSync(join(DIST, "signin.html"), "utf8");
 const publicFiles = new Set<string>([...signin.matchAll(/(?:src|href)="\.?\/?([^"?#]+)"/g)].map((m) => m[1]!).filter((f) => !f.startsWith("http")));
-for (const f of readdirSync(join(ROOT, "web/static"), { recursive: true }) as string[]) if (!f.endsWith("/") && existsSync(join(DIST, f)) && !f.match(/^icons$/)) publicFiles.add(f);
+for (const f of readdirSync(join(APP_ROOT, "web/static"), { recursive: true }) as string[]) {
+  if (!f.endsWith("/") && existsSync(join(DIST, f)) && !f.match(/^icons$/)) publicFiles.add(f);
+}
 
-// VAPID: made once, kept in secrets/, never printed.
+// VAPID keys (created once, kept in secrets/, never printed)
 const VAPID = join(SECRETS, "vapid.json");
 if (!existsSync(VAPID)) writeFileSync(VAPID, JSON.stringify(webpush.generateVAPIDKeys()), { mode: 0o600 });
 const vapid = JSON.parse(readFileSync(VAPID, "utf8")) as { publicKey: string; privateKey: string };
-// The contact of the pushes is the app's own address, also on a local run.
 webpush.setVapidDetails(C.origin, vapid.publicKey, vapid.privateKey);
 
 let app: ReturnType<typeof theApp>;
@@ -57,53 +91,460 @@ async function send(p: APush) {
   }));
   if (gone.length) app.store.change((x) => { x.subscriptions = x.subscriptions.filter((y) => !gone.includes(y.endpoint)); });
 }
-app = theApp({ planDir: PLAN, approvalsFile: C.approvalsFile, who: { owner: C.owner, lead: C.leadSession }, stateDir: STATE, rpID: RP_ID, origin: ORIGIN, pages: { dir: DIST, publicFiles }, send, vapidPublic: vapid.publicKey });
 
-// The loops: one runner for every phone.
+app = theApp({
+  planDir: PLAN,
+  approvalsFile: C.approvalsFile,
+  who: { owner: C.owner, lead: C.leadSession },
+  stateDir: SECRETS,
+  dbPath: process.env.MEANDER_DB_PATH ?? join(DATA_DIR, "meander.sqlite"),
+  rpID: RP_ID,
+  origin: ORIGIN,
+  pages: { dir: DIST, publicFiles },
+  send,
+  vapidPublic: vapid.publicKey,
+});
+
+// ---- Initial state import ----
 app.readThePlan();
 app.readTheCores();
-setInterval(() => { const a = app.readThePlan(); const b = app.readTheCores(); if (a || b) { app.tell(); void app.aLook(); } }, 2000);
-let busy = false;
-async function theLive() {
-  if (busy) return;
-  busy = true;
+app.emitEvent({ kind: "daemon_start", host: "hetzner", actor: "meander-v2", summary: `Meander v2 started (${app.view.tasks.length} tasks)` });
+
+// ---- Governor & Host Telemetry State ----
+let prevCpu = sampleProcStat();
+const cpuHist: number[] = [];
+let hetznerPressure: PressureState = "ok";
+let oraclePressure: PressureState = "ok";
+let oracleWasOk: boolean | null = null;
+let oracleWasGates: boolean | null = null;
+let prevFreeTurn = false;
+let cachedHogs: MemHog[] = scanTopMemoryHogs(6);
+let lastVerdict = "ядра в норме";
+let lastTurnIds: string[] = [];
+let lastFirst: string | null = null;
+let lastGlobalActionAt = 0;
+const lastTaskActionAt: Record<string, number> = {};
+let govLog: { at: string; text: string }[] = [];
+let stopped: StoppedEntry[] = [];
+try {
+  const prevCores = JSON.parse(readFileSync(CORES_FILE, "utf8")) as { stopped?: StoppedEntry[]; log?: { at: string; text: string }[] };
+  if (Array.isArray(prevCores.stopped)) stopped = prevCores.stopped.filter((s) => s && typeof s.task === "string" && Array.isArray(s.pids));
+  if (Array.isArray(prevCores.log)) govLog = prevCores.log.slice(-12);
+} catch {}
+
+let cachedBranches = new Map<string, string>();
+let branchesAt = 0;
+const readWorktrees = () => {
+  if (Date.now() - branchesAt < 120_000) return cachedBranches;
+  branchesAt = Date.now();
+  const m = new Map<string, string>();
   try {
-    const p = Bun.spawn(["node", join(PLAN, "plan-live.mjs")], { stdout: "pipe", stderr: "pipe" });
-    const killer = setTimeout(() => p.kill(), 25_000);
-    const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited]);
-    clearTimeout(killer);
-    if (code !== 0) throw new Error("plan-live.mjs exit " + code);
-    app.takeTheLive(out);
-  } catch (e) {
-    app.view.live = { ...app.view.live, error: "Живые данные не прочитаны: " + String(e).slice(0, 100) };
-  } finally {
-    busy = false;
+    const p = Bun.spawnSync(["git", "-C", REPO_DIR, "worktree", "list", "--porcelain"], { stdout: "pipe", stderr: "ignore" });
+    if (p.exitCode === 0) {
+      let wt = "";
+      for (const line of new TextDecoder().decode(p.stdout).split("\n")) {
+        if (line.startsWith("worktree ")) wt = line.slice(9);
+        if (line.startsWith("branch ")) m.set(line.slice(18), wt);
+      }
+    }
+  } catch {}
+  cachedBranches = m;
+  return m;
+};
+
+const readWhere = (): Record<string, unknown> => {
+  try { return JSON.parse(readFileSync(join(DATA_DIR, "where.json"), "utf8")); } catch { return {}; }
+};
+
+const fdsOf = (pid: number): string[] => {
+  try { return readdirSync(`/proc/${pid}/fd`).map((f) => { try { return readlinkSync(`/proc/${pid}/fd/${f}`); } catch { return ""; } }); } catch { return []; }
+};
+
+const cpuPctOfPids = (pids: number[]): number => {
+  if (!pids.length) return 0;
+  try {
+    const p = Bun.spawnSync(["ps", "-o", "pcpu=", "-p", pids.join(",")], { stdout: "pipe", stderr: "ignore" });
+    if (p.exitCode !== 0) return 0;
+    return new TextDecoder().decode(p.stdout).split("\n").reduce((acc, line) => acc + (Number(line.trim()) || 0), 0);
+  } catch { return 0; }
+};
+
+const hm = () => new Date().toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
+const cgOf = (task: string) => `${CGROUP_BASE}/tommos-pause-${task.replace(/[^a-z0-9-]/gi, "")}`;
+const cgroupSignal = (pids: number[], mode: "freeze" | "unfreeze", task: string) => {
+  if (DRY_GOVERNOR) return;
+  const cg = cgOf(task);
+  try { mkdirSync(cg, { recursive: true }); } catch {}
+  if (mode === "freeze") {
+    for (const pid of pids) { try { writeFileSync(`${cg}/cgroup.procs`, String(pid)); } catch {} }
+    try { writeFileSync(`${cg}/cgroup.freeze`, "1"); } catch {}
+  } else {
+    try { writeFileSync(`${cg}/cgroup.freeze`, "0"); } catch {}
+  }
+};
+const sayGov = (text: string) => { govLog = [...govLog, { at: hm(), text }].slice(-12); };
+
+const cpuAvg = (samples: number) => {
+  if (!cpuHist.length) return 0;
+  const slice = cpuHist.slice(-samples);
+  return (slice.reduce((a, b) => a + b, 0) / slice.length) * 100;
+};
+
+// Keep Hetzner metrics fresh every 2s + reap expired leases/slots + sync tasks.json/yuri.json
+function fastLoop() {
+  const now = Date.now();
+  const planChanged = app.readThePlan();
+
+  const curCpu = sampleProcStat();
+  const busy = 1 - (curCpu.idle - prevCpu.idle) / Math.max(1, curCpu.all - prevCpu.all);
+  prevCpu = curCpu;
+  cpuHist.push(Math.max(0, Math.min(1, busy)));
+  if (cpuHist.length > 90) cpuHist.shift(); // 90 * 2s = 3 min window
+
+  const expiredLeases = app.db.reapExpiredLeases(now);
+  for (const l of expiredLeases) {
+    app.emitEvent({ kind: "lease_expired", task_id: l.task_id, host: l.host, actor: l.worker_id, summary: `lease expired: ${l.kind} ${l.task_id} (${l.host})` });
+  }
+  const expiredSlots = app.db.reapExpiredSlots(now);
+  for (const s of expiredSlots) {
+    app.emitEvent({ kind: "slot_expired", task_id: s.task_id, host: s.host, actor: s.worker_id, summary: `slot expired: ${s.kind} (${s.host})` });
+  }
+
+  const busy1Pct = cpuAvg(30); // 60s
+  const busy3Pct = cpuAvg(90); // 180s
+  const hSlots = app.db.listActiveSlots("hetzner", now);
+  const hmRow = readHetznerMetrics({
+    now,
+    busy1Pct,
+    busy3Pct,
+    prevPressure: hetznerPressure,
+    activeSlots: hSlots,
+    hogs: cachedHogs,
+    verdict: lastVerdict,
+  });
+  hetznerPressure = hmRow.pressure;
+  app.db.upsertHostMetrics(hmRow);
+  app.db.setFact({
+    key: "host.hetzner",
+    value: { cpu: hmRow.cpu_pct, cpu3: hmRow.cpu_avg3_pct, load1: hmRow.load1, ram_avail_mb: hmRow.ram_avail_mb, swap_used_mb: hmRow.swap_used_mb, pressure: hmRow.pressure },
+    source: "/proc",
+    observed_at: now,
+    ttl_ms: 15_000,
+    status: "fresh",
+  });
+
+  app.view.live = {
+    ...app.view.live,
+    box: {
+      at: new Date(now).toISOString(),
+      busy1: hmRow.cpu_pct,
+      busy3: hmRow.cpu_avg3_pct,
+      load: hmRow.load1,
+      cores: hmRow.cores,
+      verdict: lastVerdict,
+      stopped: stopped.map((s) => ({ task: s.task, title: s.title, since: s.since, why: s.why })),
+    },
+  };
+
+  if (planChanged || expiredLeases.length || expiredSlots.length) {
     app.tell();
     void app.aLook();
   }
 }
-void theLive();
-setInterval(theLive, 10_000);
 
-// Conflicts: the pull requests of the approved tasks that GitHub says do not merge into main. Once a minute.
-async function theConflicts() {
+// Anti-thrash Governor loop (every 5s) + atomic legacy cores.json mirror for Claude hooks
+function governorLoop() {
+  const now = Date.now();
+  let rawTasks: Array<{ id: string; title: string; status: string; trees?: string[]; dirs?: string[]; steps?: Array<{ done?: boolean; by?: string }> }> = [];
+  let words: { approved?: string[]; paused?: string[] } = {};
+  try {
+    const parsed = JSON.parse(readFileSync(join(PLAN, "tasks.json"), "utf8"));
+    rawTasks = Array.isArray(parsed) ? parsed : parsed.tasks ?? [];
+  } catch {}
+  try {
+    words = JSON.parse(readFileSync(join(PLAN, C.approvalsFile), "utf8"));
+  } catch {}
+
+  const byId = new Map(rawTasks.map((t) => [t.id, t]));
+  const approved = words.approved ?? [];
+  const paused = words.paused ?? [];
+  const ordered = approved.filter((id) => byId.get(id)?.status === "running" && !paused.includes(id)).map((id) => byId.get(id)!);
+  const w = readWhere();
+  const wt = readWorktrees();
+  const where = {
+    tasks: rawTasks.map((t) => ({ id: t.id, dirs: [...(t.trees ?? []), ...(t.dirs ?? [])] })),
+    dirs: (w.dirs ?? {}) as Record<string, string>,
+    prs: (w.prs ?? {}) as Record<string, string>,
+    branches: (w.branches ?? {}) as Record<string, string>,
+    worktrees: wt,
+  };
+
+  const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where));
+  const heavyOf = (id: string) => scanned.filter((p) => p.task === id);
+  const loose = scanned.filter((p) => !p.task || !ordered.some((t) => t.id === p.task));
+
+  const hosts = app.db.listHostMetrics();
+  const h = hosts.find((x) => x.host === "hetzner");
+  const cores = h?.cores ?? (os.cpus().length || 8);
+  const load1 = h?.load1 ?? 0;
+  const busy1 = cpuAvg(30);
+  const busy3 = cpuAvg(90);
+  const ramAvailMb = h?.ram_avail_mb ?? 32_768;
+  const psiMemSome = h?.psi_mem_some ?? null;
+
+  // Hysteresis for turn width (eliminates 23:00-23:02 flip-flop!)
+  prevFreeTurn = nextTurnFree(load1, cores, prevFreeTurn);
+  let turnIds: string[] = lastTurnIds;
+  let first: string | null = lastFirst;
+  try {
+    const t = theTurn({ approved, paused, tasks: rawTasks, now, free: prevFreeTurn });
+    turnIds = t.turn;
+    first = t.first;
+    lastTurnIds = turnIds;
+    lastFirst = first;
+  } catch {}
+  const inTurn = new Set(turnIds);
+
+  // Drop dead stopped entries
+  stopped = stopped.filter((s) => s.pids.some((pid) => existsSync(`/proc/${pid}`)));
+  // Keep any new heavy child of an already frozen task inside its cgroup
+  for (const s of stopped) {
+    const fresh = heavyOf(s.task).map((p) => p.pid).filter((pid) => !s.pids.includes(pid));
+    if (fresh.length) {
+      cgroupSignal(fresh, "freeze", s.task);
+      s.pids.push(...fresh);
+    }
+  }
+
+  const runningRows = [
+    ...ordered.map((t, i) => ({ t, i, ps: heavyOf(t.id) })),
+    { t: { id: "no-task", title: "Процессы без задачи" }, i: 999, ps: loose },
+  ].filter((x) => x.ps.length > 0);
+
+  const candidates: GovernorCandidate[] = runningRows.map((x) => {
+    const pids = x.ps.map((p) => p.pid);
+    const fds = [...new Set(x.ps.flatMap((p) => p.pids ?? [p.pid]))].flatMap(fdsOf);
+    const locked = holdsABoxLock(fds);
+    // Only shell out to `ps` when CPU is genuinely elevated (>= 65%) or already monitoring a frozen task
+    const cpuPct = busy3 >= 65 ? cpuPctOfPids(pids) : 0;
+    return {
+      task_id: x.t.id,
+      title: x.t.title,
+      orderIndex: x.i,
+      inTurn: inTurn.has(x.t.id),
+      locked,
+      cpuPct,
+      pids,
+    };
+  });
+
+  const decision = decideGovernor({
+    now,
+    busy1,
+    busy3,
+    load1,
+    cores,
+    ramAvailMb,
+    psiMemSome,
+    pressure: hetznerPressure,
+    running: candidates,
+    stopped,
+    lastGlobalActionAt,
+    lastTaskActionAt,
+  });
+
+  if (decision.action === "freeze") {
+    cgroupSignal(decision.pids, "freeze", decision.task_id);
+    stopped.push({ task: decision.task_id, title: decision.title, since: hm(), pids: decision.pids, why: decision.why });
+    lastGlobalActionAt = now;
+    lastTaskActionAt[decision.task_id] = now;
+    const msg = `пауза «${decision.title}»: ${decision.reason}`;
+    sayGov(msg);
+    lastVerdict = `стоит ${stopped.length} по ядрам`;
+    app.emitEvent({ kind: "governor_freeze", task_id: decision.task_id, host: "hetzner", actor: "governor", summary: msg, data: { why: decision.why, busy3: Math.round(busy3), load1 } });
+  } else if (decision.action === "unfreeze") {
+    cgroupSignal(decision.pids, "unfreeze", decision.task_id);
+    stopped = stopped.filter((s) => s.task !== decision.task_id);
+    lastGlobalActionAt = now;
+    lastTaskActionAt[decision.task_id] = now;
+    const msg = `снята пауза «${decision.title}»: ${decision.reason}`;
+    sayGov(msg);
+    lastVerdict = stopped.length ? `стоит ${stopped.length} по ядрам` : "ядра свободны";
+    app.emitEvent({ kind: "governor_unfreeze", task_id: decision.task_id, host: "hetzner", actor: "governor", summary: msg, data: { busy3: Math.round(busy3), load1 } });
+  } else {
+    lastVerdict = decision.verdict;
+  }
+
+  // Atomic mirror of legacy cores.json so Claude hooks / external tools keep working seamlessly
+  writeAtomic(
+    CORES_FILE,
+    JSON.stringify({
+      at: new Date(now).toISOString(),
+      ...(DRY_GOVERNOR ? { dry: true } : {}),
+      busy1: Math.round(busy1),
+      busy3: Math.round(busy3),
+      load: Number(load1.toFixed(2)),
+      cores,
+      verdict: lastVerdict,
+      turn: turnIds,
+      width: turnIds.length,
+      first,
+      freeTurn: prevFreeTurn,
+      ramAvailMb,
+      psiMemSome,
+      running: runningRows.map((x) => ({
+        task: x.t.id,
+        n: x.ps.length,
+        ...(x.i === 999 ? { procs: looseProcs(x.ps) } : {}),
+      })),
+      stopped,
+      log: govLog,
+    }),
+  );
+
+  app.tell();
+}
+
+// Oracle SSH probe (every 15s, non-blocking)
+let oracleBusy = false;
+async function oracleLoop() {
+  if (oracleBusy) return;
+  oracleBusy = true;
+  try {
+    const now = Date.now();
+    const oSlots = app.db.listActiveSlots("oracle", now);
+    const m = await probeOracleMetrics({
+      sshKey: C.oracleSshKey,
+      remote: C.oracleRemote,
+      prevPressure: oraclePressure,
+      activeSlots: oSlots,
+      now,
+    });
+    oraclePressure = m.pressure;
+    app.db.upsertHostMetrics(m);
+    app.db.setFact({
+      key: "host.oracle",
+      value: m.ok ? { load1: m.load1, cores: m.cores, ram_avail_mb: m.ram_avail_mb, gates_running: m.gates_running, slots_busy: m.slots_busy } : null,
+      source: "ssh oracle",
+      observed_at: m.ok ? now : null,
+      ttl_ms: 45_000,
+      status: m.ok ? "fresh" : "unread",
+      error: m.error,
+    });
+    writeAtomic(
+      ORACLE_FILE,
+      JSON.stringify({
+        at: new Date(now).toISOString(),
+        ok: m.ok,
+        load: m.ok ? m.load1 : null,
+        cores: m.cores,
+        slots: m.slots_total,
+        slotsBusy: m.slots_busy,
+        gatesRunning: m.gates_running,
+        error: m.error,
+      }),
+    );
+    if (oracleWasOk !== null && oracleWasOk !== m.ok) {
+      app.emitEvent({ kind: "oracle_status", host: "oracle", actor: "probe", summary: m.ok ? `Oracle online (load=${m.load1})` : `Oracle offline: ${m.error}` });
+    } else if (oracleWasGates !== null && oracleWasGates !== m.gates_running) {
+      app.emitEvent({ kind: "oracle_gates", host: "oracle", actor: "probe", summary: m.gates_running ? "Oracle: gates started (priority)" : "Oracle: gates finished (free for checks)" });
+    }
+    oracleWasOk = m.ok;
+    oracleWasGates = m.gates_running;
+    app.tell();
+  } finally {
+    oracleBusy = false;
+  }
+}
+
+// GitHub/record live view using Meander repo's OWN daemon/plan-live.mjs (never drifted copy!)
+let liveBusy = false;
+async function liveLoop() {
+  if (liveBusy) return;
+  liveBusy = true;
+  const planLiveScript = join(REPO_ROOT, "daemon", "plan-live.mjs");
+  try {
+    const p = Bun.spawn(["node", planLiveScript], { stdout: "pipe", stderr: "pipe" });
+    const killer = setTimeout(() => { try { p.kill(); } catch {} }, 25_000);
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    clearTimeout(killer);
+    if (code !== 0) throw new Error(`plan-live.mjs exit ${code}: ${err.trim().slice(0, 80)}`);
+    app.takeTheLive(out);
+  } catch (e) {
+    const msg = "Живые данные не прочитаны: " + String(e instanceof Error ? e.message : e).slice(0, 120);
+    app.view.live = { ...app.view.live, error: msg };
+    app.db.setFact({ key: "github.plan_live", value: null, source: "plan-live.mjs", observed_at: null, ttl_ms: 60_000, status: "unread", error: msg });
+  } finally {
+    liveBusy = false;
+    app.tell();
+    void app.aLook();
+  }
+}
+
+// PR merge conflicts check (once a minute, explicit facts honesty)
+async function conflictsLoop() {
+  const now = Date.now();
   const byPr = new Map<number, string>();
   const done = new Set(app.view.tasks.filter((t) => t.status === "done").map((t) => t.id));
-  for (const t of app.view.tasks) if (app.view.words.approved.includes(t.id) && !done.has(t.id)) for (const n of t.prs) byPr.set(n, t.id);
-  if (!byPr.size) { app.setConflicts([]); return; }
-  const [owner, name] = C.repo.split("/");
-  const q = "query{repository(owner:\"" + owner + "\",name:\"" + name + "\"){" + [...byPr.keys()].map((n) => "p" + n + ":pullRequest(number:" + n + "){state mergeable}").join(" ") + "}}";
-  const p = Bun.spawn(["gh", "api", "graphql", "-f", "query=" + q], { stdout: "pipe", stderr: "ignore" });
-  const out = await new Response(p.stdout).text();
-  if ((await p.exited) !== 0) return;
-  const repo = (JSON.parse(out).data?.repository ?? {}) as Record<string, { state: string; mergeable: string } | null>;
-  const ids = new Set<string>();
-  for (const [n, id] of byPr) { const pr = repo["p" + n]; if (pr?.state === "OPEN" && pr.mergeable === "CONFLICTING") ids.add(id); }
-  app.setConflicts([...ids]);
-  void app.aLook();
+  for (const t of app.view.tasks) {
+    if (app.view.words.approved.includes(t.id) && !done.has(t.id)) {
+      for (const n of t.prs) byPr.set(n, t.id);
+    }
+  }
+  if (!byPr.size) {
+    app.setConflicts([]);
+    app.db.setFact({ key: "github.conflicts", value: { count: 0 }, source: "gh graphql", observed_at: now, ttl_ms: 180_000, status: "fresh" });
+    return;
+  }
+  try {
+    const [owner, name] = C.repo.split("/");
+    const q = `query{repository(owner:"${owner}",name:"${name}"){${[...byPr.keys()].map((n) => `p${n}:pullRequest(number:${n}){state mergeable}`).join(" ")}}}`;
+    const p = Bun.spawn(["gh", "api", "graphql", "-f", `query=${q}`], { stdout: "pipe", stderr: "pipe" });
+    const killer = setTimeout(() => { try { p.kill(); } catch {} }, 15_000);
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    clearTimeout(killer);
+    if (code !== 0) {
+      app.db.setFact({ key: "github.conflicts", value: null, source: "gh graphql", observed_at: null, ttl_ms: 180_000, status: "unread", error: (err || `gh exit ${code}`).trim().slice(0, 120) });
+      return;
+    }
+    const repo = (JSON.parse(out).data?.repository ?? {}) as Record<string, { state: string; mergeable: string } | null>;
+    const ids = new Set<string>();
+    for (const [n, id] of byPr) {
+      const pr = repo[`p${n}`];
+      if (pr?.state === "OPEN" && pr.mergeable === "CONFLICTING") ids.add(id);
+    }
+    app.setConflicts([...ids]);
+    app.db.setFact({ key: "github.conflicts", value: { count: ids.size, checked: byPr.size }, source: "gh graphql", observed_at: now, ttl_ms: 180_000, status: "fresh" });
+    void app.aLook();
+  } catch (e) {
+    app.db.setFact({ key: "github.conflicts", value: null, source: "gh graphql", observed_at: null, ttl_ms: 180_000, status: "unread", error: String(e instanceof Error ? e.message : e).slice(0, 120) });
+  }
 }
-setInterval(() => void theConflicts().catch(() => {}), 60_000);
-setTimeout(() => void theConflicts().catch(() => {}), 5000);
 
-Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch, idleTimeout: 0 });
-console.log("План Tommos on 127.0.0.1:" + PORT + " for " + ORIGIN);
+// Kick off loops cleanly
+fastLoop();
+setTimeout(governorLoop, 1500);
+void oracleLoop();
+void liveLoop();
+setTimeout(() => void conflictsLoop(), 5000);
+
+const timers = [
+  setInterval(fastLoop, 2_000),
+  setInterval(governorLoop, 5_000),
+  setInterval(() => { cachedHogs = scanTopMemoryHogs(6); }, 15_000),
+  setInterval(() => void oracleLoop(), 15_000),
+  setInterval(() => void liveLoop(), 15_000),
+  setInterval(() => void conflictsLoop(), 60_000),
+];
+
+const server = Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch, idleTimeout: 0 });
+console.log(`Meander v2 on 127.0.0.1:${PORT} for ${ORIGIN} (db: ${process.env.MEANDER_DB_PATH ?? join(DATA_DIR, "meander.sqlite")}, dryGov: ${DRY_GOVERNOR})`);
+
+const shutdown = () => {
+  for (const t of timers) clearInterval(t);
+  try { server.stop(true); } catch {}
+  try { app.db.close(); } catch {}
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);

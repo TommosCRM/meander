@@ -1,24 +1,218 @@
-// «План Tommos» on the phone: the pane's sections, rows and buttons, drawn from the look the server sends by SSE.
+// Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
 import { barOf, canDecline, sectionsOf, whatItWaitsFor, type Live, type Step, type Task, type Words } from "../src/plan";
 
-type View = { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] };
-let view: View | null = null, chosen = "", told = "", beat = 0, saying = "";
+type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
+type HostMetric = {
+  host: string;
+  ts: number;
+  ok: boolean;
+  error: string | null;
+  cores: number;
+  cpu_pct: number;
+  cpu_avg3_pct: number;
+  load1: number;
+  load5: number;
+  psi_cpu_some: number | null;
+  psi_mem_some: number | null;
+  ram_total_mb: number;
+  ram_avail_mb: number;
+  swap_total_mb: number;
+  swap_used_mb: number;
+  disk_free_gb: number | null;
+  gates_running: boolean;
+  slots_total: number;
+  slots_busy: number;
+  verdict: string;
+  pressure: "ok" | "cpu" | "ram" | "both" | "offline";
+  hogs: MemHog[];
+};
+type Lease = {
+  lease_id: string;
+  task_id: string;
+  worker_id: string;
+  host: string;
+  kind: string;
+  label: string | null;
+  started_at: number;
+  heartbeat_at: number;
+  expires_at: number;
+};
+type Slot = {
+  slot_id: string;
+  host: string;
+  kind: string;
+  task_id: string | null;
+  worker_id: string | null;
+  acquired_at: number;
+  expires_at: number;
+};
+type EventItem = {
+  id: number;
+  ts: number;
+  kind: string;
+  task_id: string | null;
+  host: string | null;
+  actor: string | null;
+  summary: string;
+};
+type FactItem = {
+  key: string;
+  source: string;
+  observed_at: number | null;
+  ttl_ms: number;
+  status: "fresh" | "stale" | "unread";
+  error: string | null;
+};
+type View = {
+  version?: string;
+  tasks: Task[];
+  words: Words;
+  live: Live;
+  error: string;
+  conflicts: string[];
+  hosts?: HostMetric[];
+  leases?: Lease[];
+  slots?: Slot[];
+  events?: EventItem[];
+  facts?: FactItem[];
+};
+type Tab = "queue" | "now" | "servers" | "feed";
+
+let view: View | null = null;
+let tab: Tab = "queue";
+let chosen = "";
+let told = "";
+let beat = 0;
+let saying = "";
+let doneOpen = false;
 const root = document.getElementById("app")!;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const SPIN = ["◐", "◓", "◑", "◒"];
-const STALE_MS = 60000;
+const STALE_MS = 60_000;
 
-function draw() {
-  if (!view) return;
-  const v = view, w = v.words, l = v.live;
-  const byId = new Map(v.tasks.map((t) => [t.id, t]));
-  const s = sectionsOf(v.tasks, w);
-  const number = new Map(s.ok.map((id, i) => [id, i + 1]));
-  const turn = new Set(s.turn), declined = new Set(s.declined), held = new Set(s.hold);
-  const stale = l.at !== "" && Date.now() - Date.parse(l.at) > STALE_MS;
-  const stateOf = (t: Task) => {
+const fmtAge = (ms: number): string => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.round(m / 60)}h`;
+};
+const fmtGb = (mb: number): string => (mb / 1024).toFixed(1);
+const fmtTime = (ts: number): string => new Date(ts).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const pctColor = (pct: number) => (pct > 80 ? "red" : pct < 55 ? "green" : "yellow");
+
+function drawHeader(v: View, now: number): string {
+  const hosts = v.hosts ?? [];
+  const hetzner = hosts.find((h) => h.host === "hetzner");
+  const oracle = hosts.find((h) => h.host === "oracle");
+  const l = v.live;
+  let h = '<div class="topbar"><div class="host-strip">';
+
+  if (hetzner) {
+    const pct = Math.max(0, Math.min(100, hetzner.cpu_pct));
+    const ink = pctColor(pct);
+    h += `<div class="cpu"><b>Hetzner</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span><span class="dim">${hetzner.load1}/${hetzner.cores}c</span></div>`;
+  } else if (l.box) {
+    const pct = Math.max(0, Math.min(100, l.box.busy1));
+    const ink = pctColor(pct);
+    h += `<div class="cpu"><b>CPU</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span></div>`;
+  }
+
+  if (oracle) {
+    if (oracle.ok) {
+      const pct = Math.max(0, Math.min(100, oracle.cpu_pct));
+      const ink = oracle.gates_running ? "yellow" : pctColor(pct);
+      h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${oracle.gates_running ? "gates" : `${oracle.load1}/${oracle.cores}c`}</span></div>`;
+    } else {
+      h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-dim" style="width:100%"></span></span><span class="red">offline</span></div>`;
+    }
+  } else if (l.oracle) {
+    const ok = l.oracle.ok;
+    const pct = ok && l.oracle.load !== null ? Math.max(0, Math.min(100, Math.round((l.oracle.load / Math.max(1, l.oracle.cores)) * 100))) : 0;
+    const ink = !ok ? "red" : l.oracle.gatesRunning ? "yellow" : pctColor(pct);
+    h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-${ink}" style="width:${ok ? pct : 100}%"></span></span><span class="${ink}">${ok ? `${l.oracle.load}/${l.oracle.cores}c` : "offline"}</span></div>`;
+  }
+  h += "</div>";
+
+  const chips: string[] = [];
+  if (hetzner) {
+    const ramCls = hetzner.ram_avail_mb < 10_240 ? "bad" : hetzner.ram_avail_mb < 14_336 ? "warn" : "ok";
+    chips.push(`<span class="chip ${ramCls}">RAM free ${fmtGb(hetzner.ram_avail_mb)}G</span>`);
+    const swapPct = hetzner.swap_total_mb > 0 ? Math.round((hetzner.swap_used_mb / hetzner.swap_total_mb) * 100) : 0;
+    if (hetzner.swap_total_mb > 0) {
+      chips.push(`<span class="chip ${swapPct >= 95 ? "bad" : swapPct >= 70 ? "warn" : "ok"}">Swap ${fmtGb(hetzner.swap_used_mb)}/${fmtGb(hetzner.swap_total_mb)}G</span>`);
+    }
+  }
+  const activeLeases = (v.leases ?? []).length;
+  const activeSlots = (v.slots ?? []).length;
+  chips.push(`<span class="chip">Leases ${activeLeases}</span>`);
+  chips.push(`<span class="chip">Slots ${activeSlots}</span>`);
+  const frozenCount = l.box?.stopped.length ?? 0;
+  if (frozenCount > 0) chips.push(`<span class="chip warn">Frozen ${frozenCount}</span>`);
+  const staleFacts = (v.facts ?? []).filter((f) => f.status !== "fresh");
+  if (staleFacts.length > 0) chips.push(`<span class="chip bad">Stale/unread ${staleFacts.length}</span>`);
+  if (chips.length) h += `<div class="chips">${chips.join("")}</div>`;
+  h += "</div>";
+
+  // Explicit honesty banner (never hides stale/unread facts!)
+  const problems: string[] = [];
+  if (v.error) problems.push(v.error);
+  if (l.error) problems.push(l.error);
+  if (l.at && now - Date.parse(l.at) > STALE_MS) problems.push(`Живые данные старше минуты (${fmtAge(now - Date.parse(l.at))}).`);
+  for (const f of staleFacts) {
+    const age = f.observed_at ? fmtAge(now - f.observed_at) : "никогда";
+    problems.push(`${f.key}: ${f.status} (${age})${f.error ? " — " + f.error : ""}`);
+  }
+  if (problems.length) h += `<div class="honesty">${problems.map((p) => `<div>• ${esc(p)}</div>`).join("")}</div>`;
+  if (saying) h += `<p class="red">${esc(saying)}</p>`;
+
+  const tabBtn = (id: Tab, label: string, count?: number) =>
+    `<button class="tab${tab === id ? " active" : ""}" data-act="tab" data-id="${id}">${label}${count !== undefined ? `<span class="badge">${count}</span>` : ""}</button>`;
+  h += `<nav class="tabs">${tabBtn("queue", "Очередь")}${tabBtn("now", "Сейчас", activeLeases || undefined)}${tabBtn("servers", "Серверы")}${tabBtn("feed", "Лента")}</nav>`;
+  return h;
+}
+
+function drawLeasesAndSlots(v: View, now: number, compact = false): string {
+  const leases = v.leases ?? [];
+  const slots = v.slots ?? [];
+  if (compact && !leases.length && !slots.length) return "";
+  let h = `<div class="live-strip">`;
+  if (compact) h += `<b>Активно сейчас:</b> `;
+  if (!leases.length && !slots.length) {
+    h += `<p class="dim">Нет активных lease или тяжёлых слотов.</p>`;
+  } else {
+    if (compact) {
+      const parts = [
+        ...leases.map((x) => `${esc(x.task_id)}:${esc(x.kind)}@${esc(x.host)} (TTL ${fmtAge(x.expires_at - now)})`),
+        ...slots.map((s) => `slot:${esc(s.kind)}@${esc(s.host)}`),
+      ];
+      h += `<span>${parts.join(" · ")}</span>`;
+    } else {
+      if (leases.length) {
+        h += `<h3>Живые leases (${leases.length})</h3>`;
+        for (const x of leases) {
+          h += `<div class="lease-row"><span class="kind-pill ok">${esc(x.kind)}</span><b>${esc(x.task_id)}</b><span class="dim">${esc(x.worker_id)} @ ${esc(x.host)}</span>${x.label ? `<span>${esc(x.label)}</span>` : ""}<span class="dim">идёт ${fmtAge(now - x.started_at)} · TTL ${fmtAge(x.expires_at - now)}</span></div>`;
+        }
+      }
+      if (slots.length) {
+        h += `<h3>Занятые слоты (${slots.length})</h3>`;
+        for (const s of slots) {
+          h += `<div class="lease-row"><span class="kind-pill">${esc(s.kind)}</span><b>${esc(s.host)}</b><span class="dim">${esc(s.task_id ?? "—")} (${esc(s.worker_id ?? "cli")})</span><span class="dim">TTL ${fmtAge(s.expires_at - now)}</span></div>`;
+        }
+      }
+    }
+  }
+  return h + "</div>";
+}
+
+function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number: Map<string, number>, turn: Set<string>, held: Set<string>, declined: Set<string>): string {
+  const w = v.words, l = v.live;
+  const mine = number.has(t.id);
+  const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps;
+  const stateOf = () => {
     if (l.box?.stopped.some((x) => x.task === t.id)) return { mark: "↓", ink: "magenta" };
     if (l.tasks[t.id]?.working) return { mark: SPIN[beat % 4]!, ink: "green" };
+    if ((v.leases ?? []).some((x) => x.task_id === t.id)) return { mark: SPIN[beat % 4]!, ink: "cyan" };
     if (turn.has(t.id)) return { mark: "…", ink: "yellow" };
     return { mark: "·", ink: "dim" };
   };
@@ -26,73 +220,154 @@ function draw() {
   const cellOf = (x: Step) => (x.done ? "█" : x.runs ? (beat % 2 ? "▓" : "▒") : x.red ? "█" : x.waits ? "…" : "░");
   const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
 
-  const row = (t: Task) => {
-    const mine = number.has(t.id);
-    const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps;
-    const st = mine ? stateOf(t) : null;
-    const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
-    let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${t.asks.length ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
-    // A row in Hold says what it waits for and offers «Запуск», which takes it back into the order (Yura, 16 Dec 2026).
-    if (held.has(t.id)) {
-      const waits = whatItWaitsFor(t);
-      if (waits) h += `<p class="dim">${esc(waits)}</p>`;
-      h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
-    }
-    if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps))}</span></div>`;
-    if (chosen === t.id) {
-      h += '<div class="body">';
-      if (t.note) h += `<p>${esc(t.note)}</p>`;
-      for (const a of t.asks) h += `<p class="red">? ${esc(a)}</p>`;
-      for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
-      if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;
-      if (t.status !== "done" && told === t.id) h += (t.explain || "Пояснения ещё нет.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
-      if (t.status === "done" && told === t.id) h += (t.check || "Как проверить, ещё не написано.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
-      const b: string[] = [];
-      if (t.status === "done" && !w.checked.includes(t.id)) {
-        if (told !== t.id) b.push(button("Как проверить", "tell", t.id));
-        b.push(button("Проверил = работает", "works", t.id, "primary"));
-      }
-      if (declined.has(t.id)) b.push(button("Вернуть", "restore", t.id));
-      if (t.status !== "done" && held.has(t.id)) {
-        if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
-        if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-        if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
-      } else if (t.status !== "done") {
-        if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
-        if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-        if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
-        if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
-        if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
-        if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));
-        if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
-        if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
-        if (mine) b.push(button("Снять", "drop", t.id));
-        if (canDecline(t, w)) b.push(button("Отказ", "decline", t.id));
-      }
-      if (b.length) h += `<div class="acts">${b.join("")}</div>`;
-      h += "</div>";
-    }
-    return h + "</div>";
-  };
+  const st = mine ? stateOf() : null;
+  const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
+  let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${t.asks.length ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
 
-  let h = "";
-  if (v.error) h += `<p class="red">${esc(v.error)}</p>`;
-  if (l.error) h += `<p class="red">${esc(l.error)}</p>`;
-  if (stale) h += '<p class="red">Живые данные старше минуты.</p>';
-  if (saying) h += `<p class="red">${esc(saying)}</p>`;
-  if (l.box) {
-    const pct = Math.max(0, Math.min(100, l.box.busy1)), ink = pct > 80 ? "red" : pct < 50 ? "green" : "yellow";
-    h += `<div class="cpu"><b>CPU</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span></div>`;
+  if (held.has(t.id)) {
+    const waits = whatItWaitsFor(t);
+    if (waits) h += `<p class="dim">${esc(waits)}</p>`;
+    h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
   }
-  const section = (title: string, ids: string[], empty = "") => `<h2>${title} (${ids.length})</h2>` + (ids.length ? ids.map((id) => row(byId.get(id)!)).join("") : empty ? `<p class="dim">${empty}</p>` : "");
-  h += section("Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
-  h += section("Hold", s.hold);
-  h += section("Ждёт вашего утверждения", s.waits);
-  h += section("Готово, проверяй", s.ready);
-  h += section("Завершено", s.done);
-  if (s.declined.length) h += section("Отказано", s.declined);
-  if ("PushManager" in window && "serviceWorker" in navigator && Notification.permission !== "granted") h += '<p><button class="act" data-act="push" data-id="">Включить уведомления</button></p>';
+  if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps))}</span></div>`;
+  if (chosen === t.id) {
+    h += '<div class="body">';
+    if (t.note) h += `<p>${esc(t.note)}</p>`;
+    for (const a of t.asks) h += `<p class="red">? ${esc(a)}</p>`;
+    for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
+    if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;
+    if (t.status !== "done" && told === t.id) h += (t.explain || "Пояснения ещё нет.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
+    if (t.status === "done" && told === t.id) h += (t.check || "Как проверить, ещё не написано.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
+    const b: string[] = [];
+    if (t.status === "done" && !w.checked.includes(t.id)) {
+      if (told !== t.id) b.push(button("Как проверить", "tell", t.id));
+      b.push(button("Проверил = работает", "works", t.id, "primary"));
+    }
+    if (declined.has(t.id)) b.push(button("Вернуть", "restore", t.id));
+    if (t.status !== "done" && held.has(t.id)) {
+      if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
+      if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
+      if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
+    } else if (t.status !== "done") {
+      if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
+      if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
+      if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
+      if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
+      if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
+      if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));
+      if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
+      if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
+      if (mine) b.push(button("Снять", "drop", t.id));
+      if (canDecline(t, w)) b.push(button("Отказ", "decline", t.id));
+    }
+    if (b.length) h += `<div class="acts">${b.join("")}</div>`;
+    h += "</div>";
+  }
+  return h + "</div>";
+}
+
+function drawServers(v: View, now: number): string {
+  const hosts = v.hosts ?? [];
+  let h = '<div class="cards">';
+  for (const host of hosts) {
+    const badgeCls = !host.ok ? "bad" : host.pressure === "ok" ? "ok" : "warn";
+    h += `<div class="card"><div class="card-head"><b>${esc(host.host.toUpperCase())}</b><span class="chip ${badgeCls}">${esc(host.ok ? host.pressure : "offline")}</span></div>`;
+    if (!host.ok) {
+      h += `<p class="red">${esc(host.error || "Не отвечает")}</p><p class="dim">Последний снимок: ${fmtAge(now - host.ts)} назад</p>`;
+    } else {
+      h += `<p class="dim">${esc(host.verdict)}</p><div class="kv">`;
+      h += `<span class="k">CPU (1m / 3m)</span><span>${host.cpu_pct}% / ${host.cpu_avg3_pct}%</span>`;
+      h += `<span class="k">Load (1m / 5m)</span><span>${host.load1} / ${host.load5} (${host.cores} cores)</span>`;
+      h += `<span class="k">PSI (cpu / mem)</span><span>${host.psi_cpu_some ?? "—"} / ${host.psi_mem_some ?? "—"}</span>`;
+      h += `<span class="k">RAM free</span><span>${fmtGb(host.ram_avail_mb)} / ${fmtGb(host.ram_total_mb)} GiB</span>`;
+      h += `<span class="k">Swap used</span><span class="${host.swap_total_mb > 0 && host.swap_used_mb / host.swap_total_mb > 0.9 ? "red" : ""}">${fmtGb(host.swap_used_mb)} / ${fmtGb(host.swap_total_mb)} GiB</span>`;
+      h += `<span class="k">Disk free</span><span>${host.disk_free_gb ?? "—"} GiB</span>`;
+      h += `<span class="k">Slots</span><span>${host.slots_busy} / ${host.slots_total}${host.gates_running ? " · gates priority" : ""}</span>`;
+      h += `<span class="k">Updated</span><span>${fmtAge(now - host.ts)} ago</span>`;
+      h += `</div>`;
+      if (host.hogs?.length) {
+        h += `<h3>Top Memory / Swap consumers</h3>`;
+        for (const hog of host.hogs) {
+          h += `<div class="hog"><span class="cmd">${esc(hog.comm)} (${hog.pid})</span><span>${hog.rss_mb}M RSS${hog.swap_mb ? ` / ${hog.swap_mb}M SW` : ""}</span></div>`;
+        }
+      }
+    }
+    h += "</div>";
+  }
+  if (!hosts.length) h += `<div class="card"><p class="dim">Метрики хостов ещё не собраны.</p></div>`;
+  h += "</div>";
+
+  const stopped = v.live.box?.stopped ?? [];
+  h += `<h2>Замороженные cgroup (${stopped.length})</h2>`;
+  if (!stopped.length) h += `<p class="dim">Ничего не заморожено (анти-трэш Governor: порог ≥ 75% busy3).</p>`;
+  else {
+    for (const st of stopped) {
+      h += `<div class="lease-row"><span class="kind-pill warn">${esc(st.why ?? "cpu")}</span><b>${esc(st.title)}</b><span class="dim">с ${esc(st.since)}</span></div>`;
+    }
+  }
+  const facts = v.facts ?? [];
+  if (facts.length) {
+    h += `<h2>Честность источников (${facts.length})</h2>`;
+    for (const f of facts) {
+      const cls = f.status === "fresh" ? "ok" : f.status === "stale" ? "warn" : "bad";
+      const age = f.observed_at ? fmtAge(now - f.observed_at) : "никогда";
+      h += `<div class="lease-row"><span class="kind-pill ${cls}">${esc(f.status)}</span><b>${esc(f.key)}</b><span class="dim">${esc(f.source)} · ${age}${f.error ? " · " + esc(f.error) : ""}</span></div>`;
+    }
+  }
+  return h;
+}
+
+function drawFeed(v: View): string {
+  const events = v.events ?? [];
+  let h = `<h2>Лента событий (${events.length})</h2>`;
+  if (!events.length) return h + `<p class="dim">Событий пока нет.</p>`;
+  for (const e of events) {
+    const cls = e.kind.includes("expired") || e.kind.includes("denied") || e.kind.includes("freeze") ? "warn" : e.kind.includes("offline") ? "bad" : "ok";
+    h += `<div class="event-row"><span class="ts">${fmtTime(e.ts)}</span><span class="kind-pill ${cls}">${esc(e.kind)}</span>${e.task_id ? `<b>${esc(e.task_id)}</b>` : ""}<span>${esc(e.summary)}</span></div>`;
+  }
+  return h;
+}
+
+function draw() {
+  if (!view) return;
+  const v = view, w = v.words;
+  const now = Date.now();
+  const byId = new Map(v.tasks.map((t) => [t.id, t]));
+  const s = sectionsOf(v.tasks, w);
+  const number = new Map(s.ok.map((id, i) => [id, i + 1]));
+  const turn = new Set(s.turn), declined = new Set(s.declined), held = new Set(s.hold);
+
+  let h = drawHeader(v, now);
+
+  if (tab === "now") {
+    h += drawLeasesAndSlots(v, now, false);
+    const activeIds = s.ok.filter((id) => turn.has(id) || v.live.tasks[id]?.working || (v.leases ?? []).some((l) => l.task_id === id));
+    h += `<h2>В работе / в очереди хода (${activeIds.length})</h2>`;
+    h += activeIds.length
+      ? activeIds.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")
+      : `<p class="dim">Сейчас активных задач в ходу нет.</p>`;
+  } else if (tab === "servers") {
+    h += drawServers(v, now);
+  } else if (tab === "feed") {
+    h += drawFeed(v);
+  } else {
+    h += drawLeasesAndSlots(v, now, true);
+    const section = (title: string, ids: string[], empty = "") =>
+      `<h2>${title} (${ids.length})</h2>` + (ids.length ? ids.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("") : empty ? `<p class="dim">${empty}</p>` : "");
+    h += section("Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
+    h += section("Hold", s.hold);
+    h += section("Ждёт вашего утверждения", s.waits);
+    h += section("Готово, проверяй", s.ready);
+    h += `<details class="fold"${doneOpen ? " open" : ""} data-fold="done"><summary><h2>Завершено (${s.done.length})</h2></summary>${s.done.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")}</details>`;
+    if (s.declined.length) h += section("Отказано", s.declined);
+  }
+
+  if ("PushManager" in window && "serviceWorker" in navigator && Notification.permission !== "granted") {
+    h += '<p><button class="act" data-act="push" data-id="">Включить уведомления</button></p>';
+  }
   root.innerHTML = h;
+  const fold = root.querySelector?.('details[data-fold="done"]') as HTMLDetailsElement | null;
+  if (fold) fold.addEventListener("toggle", () => { doneOpen = fold.open; });
 }
 
 async function post(path: string, body: unknown) {
@@ -106,6 +381,7 @@ root.addEventListener("click", async (e) => {
   const b = (e.target as HTMLElement).closest("button[data-act]") as HTMLButtonElement | null;
   if (!b) return;
   const act = b.dataset.act!, id = b.dataset.id!;
+  if (act === "tab") { tab = id as Tab; draw(); return; }
   if (act === "open") { chosen = chosen === id ? "" : id; draw(); return; }
   if (act === "tell") { told = id; draw(); return; }
   if (act === "push") { await turnOnPush(); draw(); return; }
@@ -128,7 +404,10 @@ async function turnOnPush() {
 function listen() {
   const es = new EventSource("/events");
   es.onmessage = (m) => { view = JSON.parse(m.data); draw(); };
-  es.onerror = async () => { const r = await fetch("/api/state"); if (r.status === 401) { es.close(); location.replace("/signin"); } };
+  es.onerror = async () => {
+    const r = await fetch("/api/state");
+    if (r.status === 401) { es.close(); location.replace("/signin"); }
+  };
 }
 listen();
 setInterval(() => { beat++; draw(); }, 1000);

@@ -93,10 +93,10 @@ setInterval(() => {
     const ids = tasks.map(t => t.id); state.stopped.sort((a, b) => ids.indexOf(a.task) - ids.indexOf(b.task))
     const up = state.stopped.find(s => s.why !== 'order'); if (up) { state.stopped = state.stopped.filter(s => s !== up); signal(up.pids, 'SIGCONT', up.task); say('снята пауза «' + up.title + '»: свободно ' + Math.round((1 - busy1) * 100) + '% ядер'); lastAct = Date.now() }
   }
-  // Out of turn: a task below the turn has its heavy processes frozen at once, whatever the cores; back when its turn comes.
+  // Out of turn (Case 11, 2026-12-19): NEVER freeze when cores are idle! Only order-freeze under real CPU pressure (busy3 >= 75%).
   if (got && turn.join(' ') !== lastTurn) { if (lastTurn) say('очередь: ' + turn.length + (read.first ? ' (до «' + read.first + '»)' : '')); lastTurn = turn.join(' ') }
-  if (got) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id) || lockedOf(x)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: стоит, пока выше идут задачи') }
-  if (got) for (const s of [...state.stopped]) if (s.why === 'order' && inTurn.has(s.task)) { signal(s.pids, 'SIGCONT', s.task); state.stopped = state.stopped.filter(x => x !== s); say('очередь пришла: «' + s.title + '»') }
+  if (got && hist.length >= 12 && busy3 >= 0.75 && Date.now() - lastAct > 60000) for (const x of running) { if (x.i === 999 || inTurn.has(x.t.id) || state.stopped.some(s => s.task === x.t.id) || lockedOf(x)) continue; signal(x.ps.map(p => p.pid), 'SIGSTOP', x.t.id); state.stopped.push({ task: x.t.id, title: x.t.title, since: hm(), pids: x.ps.map(p => p.pid), why: 'order' }); say('вне очереди «' + x.t.title + '»: busy3=' + Math.round(busy3 * 100) + '%'); lastAct = Date.now(); break }
+  if (got) for (const s of [...state.stopped]) if (s.why === 'order' && (inTurn.has(s.task) || (hist.length >= 12 && busy3 < 0.55))) { signal(s.pids, 'SIGCONT', s.task); state.stopped = state.stopped.filter(x => x !== s); say('очередь/ядра свободны: «' + s.title + '»'); lastAct = Date.now() }
   // A paused task stays paused: a heavy process it starts after the pause joins its frozen cgroup.
   for (const s of state.stopped) { const t = tasks.find(x => x.id === s.task); if (!t) continue; const fresh = heavyOf(t).map(p => p.pid).filter(pid => !s.pids.includes(pid)); if (fresh.length) { signal(fresh, 'SIGSTOP', s.task); s.pids.push(...fresh) } }
   state.stopped = state.stopped.filter(s => s.pids.some(pid => existsSync('/proc/' + pid)))

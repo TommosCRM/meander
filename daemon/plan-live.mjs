@@ -115,11 +115,28 @@ const of = n => {
 const cmdlines = []
 const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); if (/merge|arm/.test(a)) cmdlines.push(a.replace(/\0/g, ' ').trim()); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
 const runsIn = d => cwds.some(c => c === d || c.startsWith(d + '/'))
+// 18 Dec 2026, Yura: «нужно более системно… пусть он сам узнает эту сессию». A peer session's work on a task is learned from the
+// record, never written by hand: the worktree of a branch of the task's open PR, or a worktree whose folder or branch the task's own
+// words name. A process in it, or a file written there in the last 10 minutes, is that session's work on the task.
+const REPO = C.repoDir ?? '/home/claude/projects/the-crm'
+const theWorktreesNow = ((await run('git', ['-C', REPO, 'worktree', 'list', '--porcelain'])) ?? '').split('\n\n')
+  .map(b => ({ path: (b.match(/^worktree (.+)$/m) ?? [])[1], branch: (b.match(/^branch refs\/heads\/(.+)$/m) ?? [])[1] }))
+  .filter(w => w.path && w.path !== REPO)
+const learnedTrees = t => {
+  const words = JSON.stringify([t.title, t.text, t.note, t.left, (t.steps ?? []).map(s => s.label)])
+  const brs = new Set(openPrs.filter(o => (t.prs ?? []).map(String).includes(String(o.number))).map(o => o.headRefName))
+  return theWorktreesNow.filter(w => !(t.trees ?? []).includes(w.path) && (brs.has(w.branch) || words.includes(w.path.split('/').pop()) || (w.branch && w.branch.length > 10 && words.includes(w.branch)))).map(w => w.path)
+}
 const ages = async t => {
   const out = []
   if (builders.has(t.id)) out.push({ who: 'сборщик', s: 0 })
   for (const a of t.agents ?? []) { try { const P = T.replace(/[^/]+\/tasks\/$/, ''); const f = [T, ...readdirSync(P).map(d => P + d + '/tasks/')].map(d => d + a + '.output').find(x => { try { statSync(x); return true } catch { return false } }); if (f) out.push({ who: 'сборщик', s: Math.round((Date.now() - statSync(f).mtimeMs) / 1000) }) } catch {} }
   for (const d of t.trees ?? []) if (runsIn(d)) out.push({ who: 'сборщик', s: 0 })
+  for (const d of learnedTrees(t)) {
+    if (runsIn(d)) { out.push({ who: 'сессия', s: 0 }); continue }
+    const f = await run('bash', ['-c', 'find "$1" -path "*/node_modules" -prune -o -path "*/.git" -prune -o -path "*/.next" -prune -o -type f -mmin -10 -print -quit', '_', d])
+    if (f && f.trim()) out.push({ who: 'сессия', s: 0 })
+  }
   for (const d of t.dirs ?? []) if (runsIn(d)) out.push({ who: 'фронт', s: 0 })
   for (const d of t.dirs ?? []) {
     if (!existsSync(d)) continue
@@ -224,7 +241,7 @@ for (const t of live) {
   const recordWaits = !sIn || pIn.unread || pIn.red ? [] : sIn.nightly ? ['ночной прогон ' + sIn.nightly] : sIn.mail ? ['письмо от ' + sIn.mail.from] : []
   const peerName = typeof t.full?.peer === 'string' ? t.full.peer.trim() : ''
   const peer = peerName && C.mailDir ? peerWait(t, Date.now(), readPeerMail({ exists: existsSync, list: readdirSync, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadMailbox ?? 'tommos-dev', peerName)) : null
-  busyNow[t.id] = busyReasons({ builder: workersSeenNow.get(t.id) ?? null, ps, deploys: dep ? deploys : [], procs: cmdlines, waits: recordWaits, peer })
+  busyNow[t.id] = busyReasons({ builder: workersSeenNow.get(t.id) ?? null, ps, deploys: dep ? deploys : [], procs: cmdlines, waits: recordWaits, peer: peer ?? (at.has('сессия') ? { kind: 'peer', text: 'a peer session works in its worktree (learned from the record)' } : null) })
   if (!busyNow[t.id].length) {
     // A PR of the task GitHub did not answer, or the deploys not read while a merged PR waits for its deploy: its count is not known.
     const notRead = [...new Set([...(t.prs ?? []), ...joinedNow(t)].map(x => prRef(x, C.repo).n).filter(Boolean))].filter(n => !data[n])
