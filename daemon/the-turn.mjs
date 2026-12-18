@@ -62,7 +62,12 @@ export function countOf(t, now, busy, free = false) {
 export const passesTheTurnOn = (t, now, busy = {}, free = false) => countOf(t, now, busy, free).passes
 
 export const FREE_SHARE = 0.5
-export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy, free = false }) {
+// The CPU guard calls theTurn with no «free»: then the box's own 1-minute load decides (18 Dec 12:30: with the load at 3.2 the guard
+// kept a width of 1 and froze three tasks below, because «free» fell back to false).
+import { readFileSync as __readLoad } from 'node:fs'
+import { cpus as __cpus } from 'node:os'
+function freeNow() { try { const l = parseFloat(__readLoad('/proc/loadavg', 'utf8').split(' ')[0]); return l < FREE_SHARE * __cpus().length } catch { return false } }
+export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy, free = freeNow() }) {
   const count = busy ?? recordNow(now)
   const by = new Map(tasks.map((t) => [t.id, t]))
   const order = approved.filter((id) => by.has(id) && by.get(id).status !== 'done' && !paused.includes(id))
