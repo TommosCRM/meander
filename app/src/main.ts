@@ -190,7 +190,44 @@ const cpuAvg = (samples: number) => {
   return (slice.reduce((a, b) => a + b, 0) / slice.length) * 100;
 };
 
+const busyJsonFile = join(DATA_DIR, "busy.json");
+function mergeActiveLeasesIntoBusyJson(now = Date.now()) {
+  try {
+    const raw = existsSync(busyJsonFile) ? JSON.parse(readFileSync(busyJsonFile, "utf8")) : { at: new Date(now).toISOString(), tasks: {}, unread: {} };
+    const tasksMap = (raw.tasks && typeof raw.tasks === "object" ? raw.tasks : {}) as Record<string, Array<{ kind?: string; source?: string; n?: number; since?: number; text?: string }>>;
+    // Strip previous lease-derived entries first so refreshes are 100% idempotent.
+    for (const id of Object.keys(tasksMap)) {
+      if (Array.isArray(tasksMap[id])) tasksMap[id] = tasksMap[id]!.filter((r) => r?.source !== "lease");
+    }
+    const active = app.db.listActiveLeases(now);
+    const byTask = new Map<string, typeof active>();
+    for (const l of active) {
+      const list = byTask.get(l.task_id) ?? [];
+      list.push(l);
+      byTask.set(l.task_id, list);
+    }
+    for (const [taskId, leases] of byTask) {
+      const existing = tasksMap[taskId] ?? [];
+      const existingText = existing.map((r) => r.text ?? "").join(" ");
+      const unseenWorkers = [...new Set(leases.map((l) => l.worker_id))].filter((w) => !existingText.includes(w));
+      if (!unseenWorkers.length) continue;
+      const since = Math.min(...leases.map((l) => l.started_at));
+      const hhmm = new Date(since).toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
+      existing.push({
+        kind: "builder",
+        source: "lease",
+        n: unseenWorkers.length,
+        since,
+        text: `lease ${unseenWorkers.join(", ")} since ${hhmm}`,
+      });
+      tasksMap[taskId] = existing;
+    }
+    writeAtomic(busyJsonFile, JSON.stringify({ ...raw, at: new Date(now).toISOString(), tasks: tasksMap }));
+  } catch {}
+}
+
 // Keep Hetzner metrics fresh every 2s + reap expired leases/slots + sync tasks.json/yuri.json
+let lastLeaseFingerprint = "";
 function fastLoop() {
   const now = Date.now();
   const planChanged = app.readThePlan();
@@ -246,6 +283,11 @@ function fastLoop() {
     },
   };
 
+  const leaseFp = app.db.listActiveLeases(now).map((l) => `${l.task_id}:${l.worker_id}:${l.kind}`).sort().join("|");
+  if (leaseFp !== lastLeaseFingerprint || expiredLeases.length) {
+    lastLeaseFingerprint = leaseFp;
+    mergeActiveLeasesIntoBusyJson(now);
+  }
   if (planChanged || expiredLeases.length || expiredSlots.length) {
     app.tell();
     void app.aLook();
@@ -469,6 +511,7 @@ async function liveLoop() {
     const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     clearTimeout(killer);
     if (code !== 0) throw new Error(`plan-live.mjs exit ${code}: ${err.trim().slice(0, 80)}`);
+    mergeActiveLeasesIntoBusyJson(Date.now());
     app.takeTheLive(out);
   } catch (e) {
     const msg = "Живые данные не прочитаны: " + String(e instanceof Error ? e.message : e).slice(0, 120);
