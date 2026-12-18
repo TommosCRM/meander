@@ -1,36 +1,61 @@
 /**
- * Meander: «План Tommos» on the owner's phone, the pane of the lead's session as a web app. Bun only.
+ * Meander v2: single-process real-time plan, leases, slots, multi-host telemetry, and honest SSE.
  *
- * One process: it reads the plan's files (tasks.json and the owner's file of approvals every 2 s, cores.json every 2 s), runs the pane's own
- * plan-live.mjs every 10 s (one runner here, never one per phone), and sends each new look to the phones by
- * Server-Sent Events. A press writes the file of approvals as the pane does (the four lists, every other field kept); a press that
- * speaks to the lead appends one line {at, text} with the pane's own words to presses.jsonl, which the pane reads.
- * A push goes to the phone by the rule of push-rule.ts. Every route but the sign-in page and what it needs to load
- * needs the session: a passkey, made only through a one-time link sent to the owner by the courier.
+ * Security:
+ * - Browser routes keep existing passkey WebAuthn session gate (`plan_session`, HttpOnly, Secure, SameSite=Strict).
+ * - Machine API mutating routes (`/api/leases`, `/api/slots/*`, `/api/events/emit`, `/api/tasks/sync`)
+ *   require `Authorization: Bearer <token>` from `secrets/agent.token` (mode 0600, created once; never logged).
+ * - `GET /api/health` is minimal public liveness (no secrets, no task titles, no internal paths).
+ *
+ * Backward compatibility:
+ * - Presses still atomically update `approvalsFile` (`yuri.json`) and append `presses.jsonl`
+ *   so existing Claude hooks keep working unchanged while SQLite (`meander.sqlite`) is the canonical store.
  */
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
-import { type Who, boxOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage, theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words } from "./plan";
+import {
+  type Who, boxOf, oracleOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
+  theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words,
+} from "./plan";
+import {
+  MeanderDB, LEASE_KINDS, SLOT_KINDS, type EventRow, type FactRow, type HostMetricRow,
+  type LeaseKind, type LeaseRow, type SlotKind, type SlotRow,
+} from "./db";
+import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
 
 export type Config = {
   planDir: string;
-  /** The file of approvals the owner's presses write, in planDir. */
   approvalsFile: string;
-  /** Whose presses, and which lead session they are passed to, in the words sent to the lead. */
   who: Who;
   stateDir: string;
+  /** Where `meander.sqlite` lives (defaults to `${stateDir}/meander.sqlite`; tests pass `:memory:`). */
+  dbPath?: string;
   rpID: string;
   origin: string;
-  /** The built pages (dist/), and which of their files the sign-in page needs. */
   pages: { dir: string; publicFiles: Set<string> };
   now?: () => number;
-  /** Sends one push to every phone; null in a test. */
   send?: ((p: APush) => Promise<void>) | null;
-  /** The VAPID public key the phone subscribes with. */
   vapidPublic?: string;
+  /** Optional override for tests. */
+  agentToken?: string;
+};
+
+export type ViewV2 = {
+  version: "2.0.0";
+  tasks: Task[];
+  words: Words;
+  live: Live;
+  error: string;
+  conflicts: string[];
+  hosts: HostMetricRow[];
+  leases: LeaseRow[];
+  slots: SlotRow[];
+  events: EventRow[];
+  facts: FactRow[];
 };
 
 const COOKIE = "plan_session";
@@ -44,72 +69,189 @@ export function cookieOf(req: Request, name: string): string | null {
   }
   return null;
 }
+
 const aCookie = (name: string, value: string, maxAge: number) => `${name}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
-const json = (v: unknown, init: ResponseInit = {}) => new Response(JSON.stringify(v), { ...init, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(init.headers ?? {}) } });
+const json = (v: unknown, init: ResponseInit = {}) =>
+  new Response(JSON.stringify(v), { ...init, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...(init.headers ?? {}) } });
+
+function loadOrCreateAgentToken(stateDir: string): string {
+  const file = join(stateDir, "agent.token");
+  if (existsSync(file)) {
+    const t = readFileSync(file, "utf8").trim();
+    if (t.length >= 24) return t;
+  }
+  const tok = randomBytes(32).toString("base64url");
+  writeFileSync(file, tok + "\n", { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch {}
+  return tok;
+}
+
+function bearerMatches(req: Request, expected: string): boolean {
+  const h = req.headers.get("authorization") ?? "";
+  if (!h.startsWith("Bearer ")) return false;
+  const given = h.slice(7).trim();
+  const a = Buffer.from(given, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || a.length === 0) return false;
+  return timingSafeEqual(a, b);
+}
 
 export function theApp(cfg: Config) {
   const now = cfg.now ?? Date.now;
   const store = new Store(cfg.stateDir);
-  const TASKS = join(cfg.planDir, "tasks.json"), APPROVALS = join(cfg.planDir, cfg.approvalsFile), CORES = join(cfg.planDir, "cores.json"), PRESSES_FILE = join(cfg.planDir, "presses.jsonl");
-  const view: { tasks: Task[]; words: Words; live: Live; error: string; conflicts: string[] } = { tasks: [], words: { approved: [], paused: [], started: [], checked: [], declined: [] }, live: { at: "", error: "", tasks: {} }, error: "", conflicts: [] };
+  const db = new MeanderDB(cfg.dbPath ?? join(cfg.stateDir, "meander.sqlite"));
+  const agentToken = cfg.agentToken ?? loadOrCreateAgentToken(cfg.stateDir);
+
+  const TASKS = join(cfg.planDir, "tasks.json");
+  const APPROVALS = join(cfg.planDir, cfg.approvalsFile);
+  const CORES = join(cfg.planDir, "cores.json");
+  const ORACLE = join(cfg.planDir, "oracle.json");
+  const PRESSES_FILE = join(cfg.planDir, "presses.jsonl");
+
+  const view: ViewV2 = {
+    version: "2.0.0",
+    tasks: [],
+    words: { approved: [], paused: [], started: [], checked: [], declined: [] },
+    live: { at: "", error: "", tasks: {} },
+    error: "",
+    conflicts: [],
+    hosts: [],
+    leases: [],
+    slots: [],
+    events: [],
+    facts: [],
+  };
+
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
+  const eventClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const rule = new ThePushRule();
   const challenges = new Map<string, { challenge: string; until: number; join?: string }>();
   let seen = "";
   let pending: ReturnType<typeof setTimeout> | null = null;
 
+  const refreshDynamicView = () => {
+    const t = now();
+    view.hosts = db.listHostMetrics();
+    view.leases = db.listActiveLeases(t);
+    view.slots = db.listActiveSlots(undefined, t);
+    view.events = db.listEvents(120);
+    view.facts = db.listFacts(t);
+    // Keep live.oracle synced with native SQLite Oracle host metric
+    const o = view.hosts.find((h) => h.host === "oracle");
+    if (o) {
+      view.live = {
+        ...view.live,
+        oracle: {
+          at: new Date(o.ts).toISOString(),
+          ok: o.ok,
+          load: o.ok ? o.load1 : null,
+          cores: o.cores,
+          slots: o.slots_total,
+          slotsBusy: o.slots_busy,
+          gatesRunning: o.gates_running,
+          error: o.error,
+        },
+      };
+    }
+  };
+
   const tell = () => {
-    const line = new TextEncoder().encode("data: " + JSON.stringify(view) + "\n\n");
+    refreshDynamicView();
+    const enc = new TextEncoder();
+    const line = enc.encode("data: " + JSON.stringify(view) + "\n\n");
     for (const c of phones) { try { c.enqueue(line); } catch { phones.delete(c); } }
   };
+
+  const emitEvent = (e: { kind: string; task_id?: string | null; host?: string | null; actor?: string | null; summary: string; data?: Record<string, unknown> | null }): EventRow => {
+    const row = db.appendEvent({ ...e, ts: now() });
+    const enc = new TextEncoder();
+    const frame = enc.encode(`id: ${row.id}\nevent: ${row.kind}\ndata: ${JSON.stringify(row)}\n\n`);
+    for (const c of eventClients) { try { c.enqueue(frame); } catch { eventClients.delete(c); } }
+    return row;
+  };
+
   const aLook = async () => {
     const push = rule.observe({ tasks: view.tasks, words: view.words, live: view.live, conflicts: new Set(view.conflicts) }, now());
     if (push && cfg.send) await cfg.send(push).catch((e) => console.error("[push] not sent:", String(e).slice(0, 160)));
   };
 
-  /** tasks.json and the file of approvals, as the pane reads them. */
   function readThePlan(): boolean {
     try {
       const t = readFileSync(TASKS, "utf8");
       const y = existsSync(APPROVALS) ? readFileSync(APPROVALS, "utf8") : '{"approved":[]}';
       if (t + y === seen) return false;
-      view.tasks = tasksOf(t);
-      view.words = approvalsOf(y);
+      const rawTasks = JSON.parse(t) as unknown;
+      const parsedTasks = tasksOf(t);
+      const words = approvalsOf(y);
+      const ts = now();
+      if (Array.isArray(rawTasks)) db.replaceTasksFromJson(rawTasks, parsedTasks, ts);
+      db.setWords(words, ts);
+      db.setFact({ key: "plan.tasks_json", value: { count: parsedTasks.length }, source: "tasks.json", observed_at: ts, ttl_ms: 120_000, status: "fresh" });
+      view.tasks = parsedTasks;
+      view.words = words;
       view.error = "";
       seen = t + y;
+      return true;
     } catch (e) {
       seen = "";
-      view.error = "План не прочитан: " + String(e).slice(0, 120);
+      const err = "План не прочитан: " + String(e).slice(0, 140);
+      view.error = err;
+      db.setFact({ key: "plan.tasks_json", value: null, source: "tasks.json", observed_at: null, ttl_ms: 120_000, status: "unread", error: err });
+      return true;
     }
-    return true;
   }
+
   function readTheCores(): boolean {
+    let changed = false;
     try {
       const box = boxOf(JSON.parse(readFileSync(CORES, "utf8")));
-      if (!box || JSON.stringify(box) === JSON.stringify(view.live.box)) return false;
-      view.live = { ...view.live, box };
-      return true;
-    } catch { return false; }
+      if (box && JSON.stringify(box) !== JSON.stringify(view.live.box)) {
+        view.live = { ...view.live, box };
+        changed = true;
+      }
+    } catch {}
+    try {
+      const o = oracleOf(JSON.parse(readFileSync(ORACLE, "utf8")));
+      if (o && JSON.stringify(o) !== JSON.stringify(view.live.oracle)) {
+        view.live = { ...view.live, oracle: o };
+        changed = true;
+      }
+    } catch {}
+    return changed;
   }
+
   function takeTheLive(stdout: string) {
     const l = liveOf(stdout);
-    view.live = { ...l, box: view.live.box ?? l.box };
+    const ts = now();
+    view.live = { ...l, box: view.live.box ?? l.box, ...(view.live.oracle ? { oracle: view.live.oracle } : {}) };
+    db.setFact({
+      key: "github.plan_live",
+      value: { tasks: Object.keys(l.tasks).length },
+      source: "plan-live.mjs",
+      observed_at: l.error ? null : ts,
+      ttl_ms: 60_000,
+      status: l.error ? "unread" : "fresh",
+      error: l.error || null,
+    });
   }
+
   function append(text: string) {
     appendFileSync(PRESSES_FILE, JSON.stringify({ at: new Date(now()).toISOString(), text }) + "\n");
   }
 
   async function press(p: Press): Promise<Response> {
     const before = existsSync(APPROVALS) ? readFileSync(APPROVALS, "utf8") : null;
-    const { text, words } = theFileAfter(before, p, view.tasks, new Date(now()).toISOString());
+    const ts = now();
+    const { text, words } = theFileAfter(before, p, view.tasks, new Date(ts).toISOString());
     const tmp = APPROVALS + ".phone.tmp";
     writeFileSync(tmp, text);
     renameSync(tmp, APPROVALS);
+    db.setWords(words, ts);
     view.words = words;
     seen = "";
-    // «Отказ» speaks to the lead at once, as the pane does; the order message still follows it.
+    const title = view.tasks.find((t) => t.id === p.id)?.title ?? p.id;
+    emitEvent({ kind: "press", task_id: p.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ${p.kind} «${title}»`, data: { kind: p.kind } });
     if (p.kind === "decline") append(theDeclineMessage(cfg.who, view.tasks.find((t) => t.id === p.id)!));
-    // The order message follows the last press, as the pane's does: a new press puts it off.
     if (pending) clearTimeout(pending);
     pending = setTimeout(() => { pending = null; append(theOrderMessage(cfg.who, view.tasks, view.words)); }, soonAfter(p));
     tell();
@@ -120,6 +262,7 @@ export function theApp(cfg: Config) {
     try { return (await req.json()) as T; } catch { return null; }
   }
   const sameOrigin = (req: Request) => req.headers.get("origin") === cfg.origin;
+  const isAuthed = (req: Request) => store.aSessionHolds(cookieOf(req, COOKIE), now()) || bearerMatches(req, agentToken);
 
   async function auth(req: Request, path: string): Promise<Response> {
     if (req.method !== "POST" || !sameOrigin(req)) return json({ error: "Не тот запрос." }, { status: 403 });
@@ -191,31 +334,185 @@ export function theApp(cfg: Config) {
   async function fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
+
+    // Minimal public liveness (zero secrets, zero task titles)
+    if (path === "/api/health" && req.method === "GET") {
+      const t = now();
+      const hosts = db.listHostMetrics();
+      const facts = db.listFacts(t);
+      const h = hosts.find((x) => x.host === "hetzner");
+      const o = hosts.find((x) => x.host === "oracle");
+      return json({
+        ok: true,
+        version: "2.0.0",
+        db: "ok",
+        hetzner_ok: h ? h.ok : false,
+        oracle_ok: o ? o.ok : false,
+        active_leases: db.listActiveLeases(t).length,
+        active_slots: db.listActiveSlots(undefined, t).length,
+        facts_stale: facts.filter((f) => f.status !== "fresh").length,
+      });
+    }
+
     if (path === "/signin" || path === "/join") return aFile("signin.html");
     if (path.startsWith("/auth/")) return auth(req, path);
     const name = path.slice(1);
     if (cfg.pages.publicFiles.has(name)) return aFile(name);
 
-    // The gate: every other route needs the session.
-    if (!store.aSessionHolds(cookieOf(req, COOKIE), now())) {
+    // Machine API (strict Bearer token only — never CSRF cookie bypass)
+    if (path === "/api/leases" && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const b = await body<{ lease_id?: string; task_id?: string; worker_id?: string; host?: string; kind?: string; pid?: number; cwd?: string; label?: string; ttl_s?: number }>(req);
+      if (!b?.task_id || !b?.worker_id || !b?.kind || !LEASE_KINDS.includes(b.kind as LeaseKind)) {
+        return json({ error: "required: task_id, worker_id, kind (" + LEASE_KINDS.join("|") + ")" }, { status: 400 });
+      }
+      const { lease, created } = db.claimOrBeatLease({
+        lease_id: b.lease_id,
+        task_id: b.task_id,
+        worker_id: b.worker_id,
+        host: b.host ?? "hetzner",
+        kind: b.kind as LeaseKind,
+        pid: typeof b.pid === "number" ? b.pid : null,
+        cwd: b.cwd ?? null,
+        label: b.label ?? null,
+        ttl_s: b.ttl_s,
+        now: now(),
+      });
+      if (created) emitEvent({ kind: "lease_started", task_id: lease.task_id, host: lease.host, actor: lease.worker_id, summary: `lease ${lease.kind}: ${lease.task_id} (${lease.host})`, data: { lease_id: lease.lease_id, label: lease.label } });
+      tell();
+      return json({ ok: true, lease, created });
+    }
+
+    if (path.startsWith("/api/leases/") && req.method === "DELETE") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const leaseId = decodeURIComponent(path.slice("/api/leases/".length));
+      const released = db.releaseLease(leaseId, now());
+      if (!released) return json({ error: "lease not found" }, { status: 404 });
+      emitEvent({ kind: "lease_released", task_id: released.task_id, host: released.host, actor: released.worker_id, summary: `release ${released.kind}: ${released.task_id} (${released.host})`, data: { lease_id: released.lease_id } });
+      tell();
+      return json({ ok: true, lease: released });
+    }
+
+    if (path === "/api/slots/acquire" && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const b = await body<{ host?: string; kind?: string; task_id?: string; worker_id?: string; pid?: number; ttl_s?: number }>(req);
+      if (!b?.kind || !SLOT_KINDS.includes(b.kind as SlotKind)) {
+        return json({ error: "required: kind (" + SLOT_KINDS.join("|") + ")" }, { status: 400 });
+      }
+      const requestedHost = b.host === "hetzner" || b.host === "oracle" ? b.host : "auto";
+      const t = now();
+      db.reapExpiredSlots(t);
+      const hosts = db.listHostMetrics();
+      const hetzner = hosts.find((x) => x.host === "hetzner") ?? null;
+      const oracle = hosts.find((x) => x.host === "oracle") ?? null;
+      const hSlots = db.listActiveSlots("hetzner", t);
+      const oSlots = db.listActiveSlots("oracle", t);
+      const verdict = admitSlot({ requestedHost, kind: b.kind as SlotKind, hetzner, oracle, hetznerSlots: hSlots, oracleSlots: oSlots, now: t });
+      if (!verdict.allowed || !verdict.host) {
+        emitEvent({ kind: "slot_denied", task_id: b.task_id ?? null, host: requestedHost, actor: b.worker_id ?? null, summary: `slot denied (${b.kind}): ${verdict.reason}` });
+        return json({ ok: false, allowed: false, reason: verdict.reason }, { status: 429 });
+      }
+      const ttlMs = Math.max(15, Math.min(3600, Math.round(b.ttl_s ?? 600))) * 1000;
+      const slot: SlotRow = {
+        slot_id: crypto.randomUUID(),
+        host: verdict.host,
+        kind: b.kind as SlotKind,
+        task_id: b.task_id ?? null,
+        worker_id: b.worker_id ?? null,
+        pid: typeof b.pid === "number" ? b.pid : null,
+        acquired_at: t,
+        heartbeat_at: t,
+        expires_at: t + ttlMs,
+      };
+      db.insertSlot(slot);
+      emitEvent({ kind: "slot_acquired", task_id: slot.task_id, host: slot.host, actor: slot.worker_id, summary: `slot ${slot.kind} → ${slot.host} (${verdict.reason})`, data: { slot_id: slot.slot_id } });
+      tell();
+      return json({ ok: true, allowed: true, host: slot.host, slot, reason: verdict.reason });
+    }
+
+    if (path === "/api/slots/release" && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const b = await body<{ slot_id?: string }>(req);
+      if (!b?.slot_id) return json({ error: "required: slot_id" }, { status: 400 });
+      const released = db.releaseSlot(b.slot_id);
+      if (!released) return json({ ok: false, error: "slot not found" }, { status: 404 });
+      emitEvent({ kind: "slot_released", task_id: released.task_id, host: released.host, actor: released.worker_id, summary: `slot freed ${released.kind} (${released.host})` });
+      tell();
+      return json({ ok: true, slot: released });
+    }
+
+    if (path === "/api/events/emit" && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const b = await body<{ kind?: string; task_id?: string; host?: string; actor?: string; summary?: string; data?: Record<string, unknown> }>(req);
+      if (!b?.kind || !b?.summary) return json({ error: "required: kind, summary" }, { status: 400 });
+      const row = emitEvent({ kind: b.kind, task_id: b.task_id ?? null, host: b.host ?? null, actor: b.actor ?? "agent", summary: b.summary, data: b.data ?? null });
+      tell();
+      return json({ ok: true, event: row });
+    }
+
+    if (path === "/api/tasks/sync" && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      seen = "";
+      const changed = readThePlan();
+      if (changed) { emitEvent({ kind: "plan_sync", actor: "api", summary: `tasks synced (${view.tasks.length})` }); tell(); }
+      return json({ ok: true, count: view.tasks.length });
+    }
+
+    // The gate: every other route needs a valid browser session OR bearer token.
+    if (!isAuthed(req)) {
       if (req.method === "GET" && (path === "/" || path === "/index.html")) return Response.redirect(cfg.origin + "/signin", 302);
       return json({ error: "Нужен вход." }, { status: 401 });
     }
+
     if (path === "/" || path === "/index.html") return aFile("app.html");
-    // The app's own built files, behind the gate: a name of the pages' folder only, never a path out of it.
     if (/^[\w.-]+$/.test(name) && !name.startsWith(".") && existsSync(join(cfg.pages.dir, name))) return aFile(name);
-    if (path === "/api/state") return json(view);
+
+    if (path === "/api/state") { refreshDynamicView(); return json(view); }
+    if (path === "/api/metrics") {
+      const t = now();
+      return json({ ok: true, at: t, hosts: db.listHostMetrics(), slots: db.listActiveSlots(undefined, t), facts: db.listFacts(t) });
+    }
+    if (path === "/api/leases" && req.method === "GET") return json({ ok: true, leases: db.listActiveLeases(now()) });
+    if (path === "/api/slots" && req.method === "GET") return json({ ok: true, slots: db.listActiveSlots(undefined, now()) });
+    if (path === "/api/facts" && req.method === "GET") return json({ ok: true, facts: db.listFacts(now()) });
+    if (path === "/api/events/recent" && req.method === "GET") {
+      const limit = Math.max(1, Math.min(500, Number(url.searchParams.get("limit") ?? 100) || 100));
+      const after = Math.max(0, Number(url.searchParams.get("after") ?? 0) || 0);
+      return json({ ok: true, events: db.listEvents(limit, after) });
+    }
     if (path === "/api/push/key") return json({ key: cfg.vapidPublic ?? null });
+
     if (path === "/events") {
       let me: ReadableStreamDefaultController<Uint8Array> | null = null;
       let ping: ReturnType<typeof setInterval> | null = null;
       return new Response(new ReadableStream<Uint8Array>({
-        start(c) { me = c; phones.add(c); c.enqueue(new TextEncoder().encode("retry: 3000\ndata: " + JSON.stringify(view) + "\n\n")); ping = setInterval(() => { try { c.enqueue(new TextEncoder().encode(": ping\n\n")); } catch {} }, 25_000); },
+        start(c) {
+          me = c;
+          phones.add(c);
+          refreshDynamicView();
+          c.enqueue(new TextEncoder().encode("retry: 3000\ndata: " + JSON.stringify(view) + "\n\n"));
+          ping = setInterval(() => { try { c.enqueue(new TextEncoder().encode(": ping\n\n")); } catch {} }, 25_000);
+        },
         cancel() { if (me) phones.delete(me); if (ping) clearInterval(ping); },
       }), { headers: { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" } });
     }
+
+    if (path === "/api/events") {
+      let me: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let ping: ReturnType<typeof setInterval> | null = null;
+      return new Response(new ReadableStream<Uint8Array>({
+        start(c) {
+          me = c;
+          eventClients.add(c);
+          c.enqueue(new TextEncoder().encode("retry: 2000\n: connected\n\n"));
+          ping = setInterval(() => { try { c.enqueue(new TextEncoder().encode(": ping\n\n")); } catch {} }, 20_000);
+        },
+        cancel() { if (me) eventClients.delete(me); if (ping) clearInterval(ping); },
+      }), { headers: { "content-type": "text/event-stream", "cache-control": "no-store", "x-accel-buffering": "no" } });
+    }
+
     if (req.method === "POST") {
-      if (!sameOrigin(req)) return json({ error: "Не тот запрос." }, { status: 403 });
+      if (!sameOrigin(req) && !bearerMatches(req, agentToken)) return json({ error: "Не тот запрос." }, { status: 403 });
       if (path === "/api/press") {
         const b = await body<{ kind?: string; id?: string }>(req);
         if (!b?.id || !PRESSES.includes(b.kind as never) || !view.tasks.some((t) => t.id === b.id)) return json({ error: "Нет такой задачи или кнопки." }, { status: 400 });
@@ -226,6 +523,8 @@ export function theApp(cfg: Config) {
         const t = view.tasks.find((x) => x.id === b?.id);
         if (!t || (b?.kind !== "unclear" && b?.kind !== "ask") || (b.kind === "ask" && !t.asks.length)) return json({ error: "Нет такой задачи или кнопки." }, { status: 400 });
         append(b.kind === "ask" ? theQuestionMessage(cfg.who, t) : theStillUnclearMessage(cfg.who, t));
+        emitEvent({ kind: "say", task_id: t.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ${b.kind} «${t.title}»` });
+        tell();
         return json({ ok: true });
       }
       if (path === "/api/push/subscribe") {
@@ -238,5 +537,5 @@ export function theApp(cfg: Config) {
     return json({ error: "Нет такого адреса." }, { status: 404 });
   }
 
-  return { fetch, view, store, readThePlan, readTheCores, takeTheLive, tell, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
+  return { fetch, view, store, db, readThePlan, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
 }

@@ -52,13 +52,17 @@ describe("a task passes the turn on", () => {
 describe("one builder opens no turn below it (Yura, 17 Dec 23:05: five tasks, one builder each)", () => {
   const ONE = [{ kind: "builder", n: 1, since: NOW, text: "builder a90405c5… since 19:53" }];
   const TWO = [{ kind: "builder", n: 2, since: NOW, text: "builder a90405c5…, a067f741… since 19:53" }];
-  it("a task whose only busy reason is one builder does not pass the turn on, and the count says why", () => {
+  it("a task whose only busy reason is one builder does not pass the turn on while cores are busy, and opens when free", () => {
     expect(passesTheTurnOn(t("a"), NOW, { a: ONE })).toBe(false);
-    const p = plan([t("a"), t("b")], { busy: { a: ONE } });
-    const r = mayABuilderStart({ ...p, task: "b" });
+    // Cores busy (load 4.5 on 8 cores >= 50%): one builder holds the turn shut.
+    const busyPlan = plan([t("a"), t("b")], { busy: { a: ONE }, load: 4.5 });
+    const r = mayABuilderStart({ ...busyPlan, task: "b" });
     expect(r.ok).toBe(false);
     expect(r.why).toContain("one builder opens no turn below it");
     expect(r.why).toContain("Split «a»");
+    // Cores free (load 0 on 8 cores < 50%): one builder opens the turn below it (Yuri, 18 Dec 07:42).
+    const freePlan = plan([t("a"), t("b")], { busy: { a: ONE }, load: 0 });
+    expect(mayABuilderStart({ ...freePlan, task: "b" }).ok).toBe(true);
   });
   it("a second builder for that same task may start, whatever the load: it is the first of the turn", () => {
     const p = plan([t("a"), t("b")], { busy: { a: ONE }, load: 7.9 });

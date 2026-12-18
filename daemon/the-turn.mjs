@@ -62,16 +62,27 @@ export function countOf(t, now, busy, free = false) {
 export const passesTheTurnOn = (t, now, busy = {}, free = false) => countOf(t, now, busy, free).passes
 
 export const FREE_SHARE = 0.5
-// The CPU guard calls theTurn with no «free»: then the box's own 1-minute load decides (18 Dec 12:30: with the load at 3.2 the guard
-// kept a width of 1 and froze three tasks below, because «free» fell back to false).
+export const FREE_EXIT_SHARE = 0.68
+// Hysteresis (Case 11, 2026-12-19): eliminates the 23:00-23:02 thrashing where load crossing 4.0 flipped turn width 2 <-> 6 every minute.
+// When `busy` is passed explicitly in pure tests with no `free`, default to false so tests stay 100% deterministic (never depend on box CPU!).
 import { readFileSync as __readLoad } from 'node:fs'
 import { cpus as __cpus } from 'node:os'
-function freeNow() { try { const l = parseFloat(__readLoad('/proc/loadavg', 'utf8').split(' ')[0]); return l < FREE_SHARE * __cpus().length } catch { return false } }
-export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy, free = freeNow() }) {
+let __prevFree = false
+function freeNow(prev = __prevFree) {
+  try {
+    const l = parseFloat(__readLoad('/proc/loadavg', 'utf8').split(' ')[0])
+    const cores = __cpus().length || 1
+    const ratio = l / cores
+    __prevFree = prev ? ratio <= FREE_EXIT_SHARE : ratio < FREE_SHARE
+    return __prevFree
+  } catch { return false }
+}
+export function theTurn({ approved = [], paused = [], tasks = [], now = Date.now(), busy, free, prevFree }) {
   const count = busy ?? recordNow(now)
+  const isFree = free !== undefined ? free : (busy !== undefined ? false : freeNow(prevFree ?? __prevFree))
   const by = new Map(tasks.map((t) => [t.id, t]))
   const order = approved.filter((id) => by.has(id) && by.get(id).status !== 'done' && !paused.includes(id))
-  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now, count, free))
+  const at = order.findIndex((id) => !passesTheTurnOn(by.get(id), now, count, isFree))
   return { order, first: at < 0 ? null : order[at], turn: at < 0 ? order : order.slice(0, at + 1) }
 }
 

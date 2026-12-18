@@ -41,10 +41,11 @@ describe("busy is counted from the record", () => {
     const busy = busyOf(fs, ["top", "lower"]);
     expect(busy.top.map((r: any) => r.kind)).toEqual(["builder"]);
     expect(busySaid(busy.top)).toMatch(/^busy: builder a1b2c3d4… since \d\d:\d\d$/);
-    // 17 Dec 23:05: one builder alone opens no turn below it (five tasks ran with one builder each); a second hand goes to «top».
-    const below = mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "lower" });
+    // 17 Dec 23:05 + 18 Dec 07:42: while cores are busy (>= 50%), one builder alone opens no turn below it; when free (< 50%), it opens.
+    const below = mayABuilderStart({ ...plan([t("top"), t("lower")]), load: 4.5, busy, task: "lower" });
     expect(below.ok).toBe(false);
     expect(below.why).toContain("one builder opens no turn below it");
+    expect(mayABuilderStart({ ...plan([t("top"), t("lower")]), load: 0, busy, task: "lower" })).toEqual({ ok: true });
     expect(mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "top" })).toEqual({ ok: true });
   });
 
