@@ -100,6 +100,32 @@ const fmtAge = (ms: number): string => {
 const fmtGb = (mb: number): string => (mb / 1024).toFixed(1);
 const fmtTime = (ts: number): string => new Date(ts).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const pctColor = (pct: number) => (pct > 80 ? "red" : pct < 55 ? "green" : "yellow");
+const ramColor = (availMb: number, psiMem: number | null) =>
+  availMb < 8_192 || (psiMem !== null && psiMem >= 10) ? "red" : availMb < 16_384 ? "yellow" : "green";
+const swapBarStyle = (swapPct: number, availMb: number, psiMem: number | null): { bar: string; txt: string; note: string } => {
+  const realPressure = availMb < 16_384 || (psiMem !== null && psiMem >= 10);
+  if (swapPct >= 90 && realPressure) return { bar: "bg-red", txt: "red", note: "" };
+  if (swapPct >= 90) return { bar: "bg-muted-warn", txt: "yellow", note: " (холодный)" };
+  if (swapPct >= 70) return { bar: "bg-yellow", txt: "yellow", note: "" };
+  return { bar: "bg-green", txt: "dim", note: "" };
+};
+
+function drawHostMeters(host: HostMetric, showSwapNote = false): string {
+  const cpuPct = Math.max(0, Math.min(100, host.cpu_pct));
+  const cpuInk = host.gates_running ? "yellow" : pctColor(cpuPct);
+  const ramUsedMb = Math.max(0, host.ram_total_mb - host.ram_avail_mb);
+  const ramUsedPct = host.ram_total_mb > 0 ? Math.max(0, Math.min(100, Math.round((ramUsedMb / host.ram_total_mb) * 100))) : 0;
+  const rInk = ramColor(host.ram_avail_mb, host.psi_mem_some);
+
+  let h = `<div class="cpu"><span class="lbl">CPU</span><span class="meter"><span class="fill bg-${cpuInk}" style="width:${cpuPct}%"></span></span><span class="val ${cpuInk}">${host.gates_running ? "gates" : `${cpuPct}%`} · ${host.load1}/${host.cores}c</span></div>`;
+  h += `<div class="cpu"><span class="lbl">RAM</span><span class="meter"><span class="fill bg-${rInk}" style="width:${ramUsedPct}%"></span></span><span class="val ${rInk}">free ${fmtGb(host.ram_avail_mb)}G</span></div>`;
+  if (host.swap_total_mb > 0) {
+    const swapPct = Math.max(0, Math.min(100, Math.round((host.swap_used_mb / host.swap_total_mb) * 100)));
+    const sw = swapBarStyle(swapPct, host.ram_avail_mb, host.psi_mem_some);
+    h += `<div class="cpu"><span class="lbl">SWP</span><span class="meter thin"><span class="fill ${sw.bar}" style="width:${swapPct}%"></span></span><span class="val ${sw.txt}">${fmtGb(host.swap_used_mb)}/${fmtGb(host.swap_total_mb)}G${showSwapNote ? sw.note : ""}</span></div>`;
+  }
+  return h;
+}
 
 function drawHeader(v: View, now: number): string {
   const hosts = v.hosts ?? [];
@@ -109,40 +135,33 @@ function drawHeader(v: View, now: number): string {
   let h = '<div class="topbar"><div class="host-strip">';
 
   if (hetzner) {
-    const pct = Math.max(0, Math.min(100, hetzner.cpu_pct));
-    const ink = pctColor(pct);
-    h += `<div class="cpu"><b>Hetzner</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span><span class="dim">${hetzner.load1}/${hetzner.cores}c</span></div>`;
+    const memPsi = hetzner.psi_mem_some;
+    const memCls = ramColor(hetzner.ram_avail_mb, memPsi) === "red" ? "bad" : ramColor(hetzner.ram_avail_mb, memPsi) === "yellow" ? "warn" : "ok";
+    const badge = memPsi !== null && memPsi >= 1 ? `PSI mem ${memPsi}` : `slots ${hetzner.slots_busy}/${hetzner.slots_total}`;
+    h += `<div class="host-box"><div class="host-box-head"><b>Hetzner</b><span class="chip ${memCls}">${esc(badge)}</span></div>${drawHostMeters(hetzner)}</div>`;
   } else if (l.box) {
     const pct = Math.max(0, Math.min(100, l.box.busy1));
     const ink = pctColor(pct);
-    h += `<div class="cpu"><b>CPU</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span></div>`;
+    h += `<div class="host-box"><div class="cpu"><b>CPU</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${pct}%</span></div></div>`;
   }
 
   if (oracle) {
     if (oracle.ok) {
-      const pct = Math.max(0, Math.min(100, oracle.cpu_pct));
-      const ink = oracle.gates_running ? "yellow" : pctColor(pct);
-      h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-${ink}" style="width:${pct}%"></span></span><span class="${ink}">${oracle.gates_running ? "gates" : `${oracle.load1}/${oracle.cores}c`}</span></div>`;
+      const oCls = oracle.gates_running ? "warn" : ramColor(oracle.ram_avail_mb, oracle.psi_mem_some) === "red" ? "bad" : "ok";
+      const oBadge = oracle.gates_running ? "gates priority" : `slots ${oracle.slots_busy}/${oracle.slots_total}`;
+      h += `<div class="host-box"><div class="host-box-head"><b>Oracle</b><span class="chip ${oCls}">${esc(oBadge)}</span></div>${drawHostMeters(oracle)}</div>`;
     } else {
-      h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-dim" style="width:100%"></span></span><span class="red">offline</span></div>`;
+      h += `<div class="host-box"><div class="host-box-head"><b>Oracle</b><span class="chip bad">offline</span></div><div class="cpu"><span class="lbl">CPU</span><span class="meter"><span class="fill bg-dim" style="width:100%"></span></span><span class="val red">offline</span></div></div>`;
     }
   } else if (l.oracle) {
     const ok = l.oracle.ok;
     const pct = ok && l.oracle.load !== null ? Math.max(0, Math.min(100, Math.round((l.oracle.load / Math.max(1, l.oracle.cores)) * 100))) : 0;
     const ink = !ok ? "red" : l.oracle.gatesRunning ? "yellow" : pctColor(pct);
-    h += `<div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-${ink}" style="width:${ok ? pct : 100}%"></span></span><span class="${ink}">${ok ? `${l.oracle.load}/${l.oracle.cores}c` : "offline"}</span></div>`;
+    h += `<div class="host-box"><div class="cpu"><b>Oracle</b><span class="meter"><span class="fill bg-${ink}" style="width:${ok ? pct : 100}%"></span></span><span class="${ink}">${ok ? `${l.oracle.load}/${l.oracle.cores}c` : "offline"}</span></div></div>`;
   }
   h += "</div>";
 
   const chips: string[] = [];
-  if (hetzner) {
-    const ramCls = hetzner.ram_avail_mb < 10_240 ? "bad" : hetzner.ram_avail_mb < 14_336 ? "warn" : "ok";
-    chips.push(`<span class="chip ${ramCls}">RAM free ${fmtGb(hetzner.ram_avail_mb)}G</span>`);
-    const swapPct = hetzner.swap_total_mb > 0 ? Math.round((hetzner.swap_used_mb / hetzner.swap_total_mb) * 100) : 0;
-    if (hetzner.swap_total_mb > 0) {
-      chips.push(`<span class="chip ${swapPct >= 95 ? "bad" : swapPct >= 70 ? "warn" : "ok"}">Swap ${fmtGb(hetzner.swap_used_mb)}/${fmtGb(hetzner.swap_total_mb)}G</span>`);
-    }
-  }
   const activeLeases = (v.leases ?? []).length;
   const activeSlots = (v.slots ?? []).length;
   chips.push(`<span class="chip">Leases ${activeLeases}</span>`);
@@ -275,12 +294,14 @@ function drawServers(v: View, now: number): string {
     if (!host.ok) {
       h += `<p class="red">${esc(host.error || "Не отвечает")}</p><p class="dim">Последний снимок: ${fmtAge(now - host.ts)} назад</p>`;
     } else {
-      h += `<p class="dim">${esc(host.verdict)}</p><div class="kv">`;
+      h += `<p class="dim">${esc(host.verdict)}</p><div class="card-meters">${drawHostMeters(host, true)}</div><div class="kv">`;
       h += `<span class="k">CPU (1m / 3m)</span><span>${host.cpu_pct}% / ${host.cpu_avg3_pct}%</span>`;
       h += `<span class="k">Load (1m / 5m)</span><span>${host.load1} / ${host.load5} (${host.cores} cores)</span>`;
       h += `<span class="k">PSI (cpu / mem)</span><span>${host.psi_cpu_some ?? "—"} / ${host.psi_mem_some ?? "—"}</span>`;
       h += `<span class="k">RAM free</span><span>${fmtGb(host.ram_avail_mb)} / ${fmtGb(host.ram_total_mb)} GiB</span>`;
-      h += `<span class="k">Swap used</span><span class="${host.swap_total_mb > 0 && host.swap_used_mb / host.swap_total_mb > 0.9 ? "red" : ""}">${fmtGb(host.swap_used_mb)} / ${fmtGb(host.swap_total_mb)} GiB</span>`;
+      const sPct = host.swap_total_mb > 0 ? Math.round((host.swap_used_mb / host.swap_total_mb) * 100) : 0;
+      const sStyle = swapBarStyle(sPct, host.ram_avail_mb, host.psi_mem_some);
+      h += `<span class="k">Swap used</span><span class="${sStyle.txt}">${fmtGb(host.swap_used_mb)} / ${fmtGb(host.swap_total_mb)} GiB${sStyle.note}</span>`;
       h += `<span class="k">Disk free</span><span>${host.disk_free_gb ?? "—"} GiB</span>`;
       h += `<span class="k">Slots</span><span>${host.slots_busy} / ${host.slots_total}${host.gates_running ? " · gates priority" : ""}</span>`;
       h += `<span class="k">Updated</span><span>${fmtAge(now - host.ts)} ago</span>`;
