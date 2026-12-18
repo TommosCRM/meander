@@ -23,6 +23,10 @@ import {
   decideGovernor, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
   scanHeavyProcessesForTask, scanTopMemoryHogs, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
+import {
+  evaluateHostAlerts, findRunawayProcesses, readOomKillCount, scanUserProcesses,
+  sendTelegramAlert, stopProcessGroup, type GuardianState,
+} from "./memory-guardian";
 import type { APush } from "./push-rule";
 import { theTurn } from "../../daemon/the-turn.mjs";
 import { holdsABoxLock, looseProcs, ownerOf } from "../../daemon/the-pause.mjs";
@@ -564,9 +568,59 @@ async function conflictsLoop() {
   }
 }
 
+// Memory Guardian: smart alerts (persisted in SQLite meta) + runaway process watchdog replacing cron the-memory-watch.py
+const GUARDIAN_META_KEY = "memory_guardian_state";
+let guardianState: GuardianState = {};
+try {
+  const saved = app.db.getMeta(GUARDIAN_META_KEY);
+  if (saved) guardianState = JSON.parse(saved) as GuardianState;
+} catch {}
+let watchdogBusy = false;
+async function memoryGuardianLoop() {
+  const now = Date.now();
+  const hosts = app.db.listHostMetrics();
+  const oomTotal = readOomKillCount();
+  let stateChanged = false;
+  for (const m of hosts) {
+    const { next, alerts } = evaluateHostAlerts({
+      metric: m,
+      prev: guardianState[m.host],
+      oomKillTotal: m.host === "hetzner" ? oomTotal : null,
+      now,
+    });
+    if (JSON.stringify(next) !== JSON.stringify(guardianState[m.host])) {
+      guardianState[m.host] = next;
+      stateChanged = true;
+    }
+    for (const a of alerts) {
+      app.emitEvent({ kind: a.kind, host: a.host, actor: "memory-guardian", summary: `${a.title}: ${a.body.split("\n")[0]}` });
+      void send({ title: a.title, body: a.body, lines: [a.body] }).catch(() => {});
+      if (a.sendTelegram) void sendTelegramAlert(C.courier, `${a.title}\n${a.body}`);
+    }
+  }
+  if (stateChanged) app.db.setMeta(GUARDIAN_META_KEY, JSON.stringify(guardianState));
+
+  if (watchdogBusy) return;
+  watchdogBusy = true;
+  try {
+    const hits = findRunawayProcesses(scanUserProcesses(), now, process.pid);
+    for (const { row, why } of hits) {
+      const line = await stopProcessGroup(row, why, DRY_GOVERNOR);
+      app.emitEvent({ kind: DRY_GOVERNOR ? "memory_watchdog_dry" : "memory_watchdog_kill", host: "hetzner", actor: "memory-guardian", summary: line, data: { pid: row.pid, mb: row.mb, cwd: row.cwd } });
+      if (!DRY_GOVERNOR) {
+        void send({ title: "Meander: остановлен процесс", body: `${row.cwd}: ${why}`, lines: [line] }).catch(() => {});
+      }
+      app.tell();
+    }
+  } finally {
+    watchdogBusy = false;
+  }
+}
+
 // Kick off loops cleanly
 fastLoop();
 setTimeout(governorLoop, 1500);
+setTimeout(() => void memoryGuardianLoop(), 8_000);
 void oracleLoop();
 void liveLoop();
 setTimeout(() => void conflictsLoop(), 5000);
@@ -575,6 +629,7 @@ const timers = [
   setInterval(fastLoop, 2_000),
   setInterval(governorLoop, 5_000),
   setInterval(() => { cachedHogs = scanTopMemoryHogs(6); }, 15_000),
+  setInterval(() => void memoryGuardianLoop(), 30_000),
   setInterval(() => void oracleLoop(), 15_000),
   setInterval(() => void liveLoop(), 15_000),
   setInterval(() => void conflictsLoop(), 60_000),
