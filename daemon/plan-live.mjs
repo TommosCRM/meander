@@ -34,7 +34,7 @@ const pre = tasks.filter(t => approved.includes(t.id) && (t.status !== 'done' ||
 // A PR joins its task by itself (a «Task: <id>» line, the id in the title or body, a branch in the task's trees); a join is kept in joined.json, so a merged PR stays with its task.
 const joinedFile = joinPath(STATE, 'joined.json')
 const joined = readJson(joinedFile, {})
-const FIELDS = 'number state isDraft mergedAt baseRefName mergeCommit{oid} commits(last:1){nodes{commit{committedDate messageHeadline checkSuites(first:30){nodes{checkRuns(first:10){nodes{name status conclusion startedAt}}}}}}}'
+const FIELDS = 'number state isDraft mergedAt baseRefName mergeQueueEntry{state position} mergeCommit{oid} commits(last:1){nodes{commit{committedDate messageHeadline checkSuites(first:30){nodes{checkRuns(first:20){nodes{name status conclusion startedAt}}}}}}}'
 // Every PR a task names (its prs, the PRs joined to it, the PR of each step) is checked at the edge: only a number of this repo reaches the query, so one wrong entry never breaks the read of the others.
 const refsOf = t => [...(t.prs ?? []), ...(joined[t.id] ?? []), ...(t.steps ?? []).map(s => s.pr).filter(x => x != null)]
 const numsOf = ts => [...new Set(ts.flatMap(refsOf).map(x => prRef(x, C.repo).n).filter(Boolean))]
@@ -104,11 +104,15 @@ const of = n => {
   const runs = (p.commits?.nodes?.[0]?.commit?.checkSuites?.nodes ?? []).flatMap(s => s.checkRuns?.nodes ?? [])
   // GitHub keeps no order of runs by itself: the newest of a name is the one that stands.
   const last = name => runs.filter(r => r.name === name).sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null
+  const CI_V2_NAMES = new Set(['CI v2 required verdict', 'gate-trigger', 'CI shard 1/3', 'CI shard 2/3', 'CI shard 3/3', 'Production Next.js build (merge_group / ci-v2-build)', 'Real Postgres 17 migration proof (UP -> PROOF -> DOWN -> UP)', 'Postgres 17 connectivity check'])
+  const ciV2Runs = runs.filter(r => CI_V2_NAMES.has(r.name) || /^CI shard \d+\/\d+$/.test(r.name ?? ''))
+  const ciV2Active = ciV2Runs.find(r => r.status === 'QUEUED' || r.status === 'IN_PROGRESS') ?? null
+  const ciV2 = ciV2Active ?? last('CI v2 required verdict')
   const isLive = !!p.mergedAt && deploys.some(d => d.conclusion === 'success' && Date.parse(d.createdAt) >= Date.parse(p.mergedAt) - 5000)
   // A merge of main into the branch (GitHub's «Update branch») is no work of a builder: it proves no delivery.
   const head = p.commits?.nodes?.[0]?.commit
   const lastAt = /^Merge (branch|remote-tracking branch|pull request)\b/.test(head?.messageHeadline ?? '') ? NaN : Date.parse(head?.committedDate ?? '')
-  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, check: last('check'), review: last('review') }
+  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, inQueue: !!p.mergeQueueEntry, mergeQueueState: p.mergeQueueEntry?.state ?? null, check: last('check'), review: last('review'), ciV2, semanticReview: last('semantic-review') }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 // The command lines of this box, for the merge jobs the lead armed (busy.mjs armedJob).

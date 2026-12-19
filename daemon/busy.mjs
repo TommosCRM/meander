@@ -68,8 +68,12 @@ export function busyReasons({ builder = null, ps = [], deploys = [], procs = [],
   if (wp) out.push({ kind: 'review', text: wp.proc + ' in ' + wp.tree })
   for (const p of ps ?? []) {
     if (p.state === 'OPEN' && !p.draft) {
-      const g = [['check', p.check], ['review', p.review]].filter(([, r]) => inProgress(r))
-      if (g.length) out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in check (' + g.map(([k, r]) => k + ' ' + r.status.toLowerCase()).join(', ') + ')' })
+      if (p.inQueue) {
+        out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in merge queue (' + String(p.mergeQueueState ?? 'QUEUED').toLowerCase() + ')' })
+      } else {
+        const g = [['check', p.check], ['review', p.review], ['ci-v2', p.ciV2], ['semantic-review', p.semanticReview]].filter(([, r]) => inProgress(r))
+        if (g.length) out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in check (' + g.map(([k, r]) => k + ' ' + r.status.toLowerCase()).join(', ') + ')' })
+      }
     }
     if (p.merged && !p.live && p.mergedAt) {
       // The deploy of its merge: the first deploy run created at or after the merge (5 s of clock), while it has not completed.
