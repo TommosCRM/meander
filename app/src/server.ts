@@ -16,12 +16,12 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import {
-  type Who, boxOf, oracleOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
+  type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
   theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words,
 } from "./plan";
 import {
-  MeanderDB, LEASE_KINDS, SLOT_KINDS, type EventRow, type FactRow, type HostMetricRow,
-  type LeaseKind, type LeaseRow, type SlotKind, type SlotRow,
+  MeanderDB, PlanChangedError, LEASE_KINDS, SLOT_KINDS, type EventRow, type FactRow, type HostMetricRow,
+  type LeaseKind, type LeaseRow, type PlanViolation, type SlotKind, type SlotRow,
 } from "./db";
 import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
@@ -128,6 +128,7 @@ export function theApp(cfg: Config) {
   const challenges = new Map<string, { challenge: string; until: number; join?: string }>();
   let seen = "";
   let pending: ReturnType<typeof setTimeout> | null = null;
+  let lastPlanViolations: PlanViolation[] = [];
 
   const refreshDynamicView = () => {
     const t = now();
@@ -184,12 +185,25 @@ export function theApp(cfg: Config) {
       const parsedTasks = tasksOf(t);
       const words = approvalsOf(y);
       const ts = now();
-      if (Array.isArray(rawTasks)) db.replaceTasksFromJson(rawTasks, parsedTasks, ts);
+      let rejected: PlanViolation[] = [];
+      if (Array.isArray(rawTasks)) {
+        const res = db.replaceTasksFromJson(rawTasks, parsedTasks, ts);
+        rejected = res.rejected;
+      }
+      lastPlanViolations = rejected;
       db.setWords(words, ts);
-      db.setFact({ key: "plan.tasks_json", value: { count: parsedTasks.length }, source: "tasks.json", observed_at: ts, ttl_ms: 120_000, status: "fresh" });
-      view.tasks = parsedTasks;
+      const effectiveTasks = rejected.length ? db.listTasks() : parsedTasks;
+      view.tasks = effectiveTasks;
       view.words = words;
-      view.error = "";
+      if (rejected.length) {
+        const msg = "PLAN CHANGED: " + rejected.map((v) => v.error).join("; ");
+        view.error = msg.slice(0, 300);
+        db.setFact({ key: "plan.tasks_json", value: { count: effectiveTasks.length, rejected: rejected.length }, source: "tasks.json", observed_at: ts, ttl_ms: 120_000, status: "stale", error: view.error });
+        emitEvent({ kind: "plan_changed", actor: "sync", summary: view.error, data: { violations: rejected } });
+      } else {
+        db.setFact({ key: "plan.tasks_json", value: { count: effectiveTasks.length }, source: "tasks.json", observed_at: ts, ttl_ms: 120_000, status: "fresh" });
+        view.error = "";
+      }
       seen = t + y;
       return true;
     } catch (e) {
@@ -454,8 +468,34 @@ export function theApp(cfg: Config) {
       if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
       seen = "";
       const changed = readThePlan();
+      if (lastPlanViolations.length) {
+        tell();
+        return json({ ok: false, error: "PLAN CHANGED", violations: lastPlanViolations, count: view.tasks.length }, { status: 409 });
+      }
       if (changed) { emitEvent({ kind: "plan_sync", actor: "api", summary: `tasks synced (${view.tasks.length})` }); tell(); }
       return json({ ok: true, count: view.tasks.length });
+    }
+
+    const stepsMatch = path.match(/^\/api\/tasks\/([^/]+)\/steps$/);
+    if (stepsMatch && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      const taskId = decodeURIComponent(stepsMatch[1]!);
+      const b = await body<{ steps?: unknown }>(req);
+      if (!Array.isArray(b?.steps)) return json({ error: "required: steps (array)" }, { status: 400 });
+      try {
+        const updated = db.updateTaskSteps(taskId, stepsOf(b.steps), now());
+        if (!updated) return json({ ok: false, error: "task not found" }, { status: 404 });
+        view.tasks = db.listTasks();
+        emitEvent({ kind: "task_steps_updated", task_id: taskId, actor: "api", summary: `steps updated: ${taskId}` });
+        tell();
+        return json({ ok: true, task: updated });
+      } catch (e) {
+        if (e instanceof PlanChangedError) {
+          emitEvent({ kind: "plan_changed", task_id: taskId, actor: "api", summary: e.message, data: { violations: e.violations } });
+          return json({ ok: false, error: "PLAN CHANGED", detail: e.message, violations: e.violations }, { status: 409 });
+        }
+        throw e;
+      }
     }
 
     // The gate: every other route needs a valid browser session OR bearer token.

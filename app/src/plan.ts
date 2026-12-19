@@ -5,7 +5,8 @@
 
 export type Status = "new" | "running" | "blocked" | "done";
 export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean; unread?: boolean; hand?: boolean };
-export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[] };
+export type TaskPlan = { at: string; labels: string[] };
+export type Task = { id: string; title: string; status: Status; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[]; plan?: TaskPlan };
 export type Words = { approved: string[]; paused: string[]; started: string[]; checked: string[]; declined: string[] };
 export type Act = { text: string; since: string };
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[]; line?: string; nag?: boolean };
@@ -25,10 +26,32 @@ export function stepsOf(v: unknown): Step[] {
   return v.map((s) => ({ label: aText(rec(s).label), done: rec(s).done === true, runs: rec(s).runs === true, red: rec(s).red === true, waits: rec(s).waits === true, unproven: rec(s).unproven === true, unread: rec(s).unread === true, hand: rec(s).hand === true })).filter((s) => s.label !== "");
 }
 
+export function planOf(v: unknown): TaskPlan | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const r = rec(v);
+  const at = aText(r.at).trim();
+  if (!at || !Array.isArray(r.labels)) return undefined;
+  return { at, labels: r.labels.filter((x): x is string => typeof x === "string" && x !== "") };
+}
+
+export function planLabelsMatch(plan: TaskPlan, steps: Step[]): { ok: true } | { ok: false; error: string } {
+  const planned = plan.labels;
+  const actual = steps.map((s) => s.label);
+  if (planned.length !== actual.length || planned.some((l, i) => l !== actual[i])) {
+    return {
+      ok: false,
+      error: `PLAN CHANGED: expected ${planned.length} step(s) [${planned.join(" | ")}], got ${actual.length} [${actual.join(" | ")}]`,
+    };
+  }
+  return { ok: true };
+}
+
 /** The count of a task's bar: done of the steps the record could read; the steps not read and those marked done by hand with no proof stand apart, in words. */
-export function barOf(steps: Step[]): string {
-  const unread = steps.filter((s) => s.unread).length, hand = steps.filter((s) => s.hand).length;
-  return steps.filter((s) => s.done).length + "/" + (steps.length - unread) + (unread ? " · " + unread + " не прочитано" : "") + (hand ? " · " + hand + " рукой" : "");
+export function barOf(steps: Step[], plan?: TaskPlan): string {
+  const scoped = plan ? steps.filter((s) => plan.labels.includes(s.label)) : steps;
+  const unread = scoped.filter((s) => s.unread).length, hand = scoped.filter((s) => s.hand).length;
+  const total = plan ? plan.labels.length - unread : scoped.length - unread;
+  return scoped.filter((s) => s.done).length + "/" + total + (unread ? " · " + unread + " не прочитано" : "") + (hand ? " · " + hand + " рукой" : "");
 }
 
 export function tasksOf(text: string): Task[] {
@@ -38,7 +61,8 @@ export function tasksOf(text: string): Task[] {
   return all.filter((t) => !rec(t).offScreen).map((t) => {
     const r = rec(t);
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Status) : "new";
-    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: openAskTexts(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [], left: aList(r.left) };
+    const plan = planOf(r.plan);
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: openAskTexts(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === "number") : [], left: aList(r.left), ...(plan ? { plan } : {}) };
   });
 }
 

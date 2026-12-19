@@ -248,7 +248,8 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
     if (waits) h += `<p class="dim">${esc(waits)}</p>`;
     h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
   }
-  if (mine && steps.length) h += `<div class="bar">${steps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps))}</span></div>`;
+  const barSteps = t.plan ? steps.filter((x) => t.plan!.labels.includes(x.label)) : steps;
+  if (mine && barSteps.length) h += `<div class="bar">${barSteps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps, t.plan))}</span></div>`;
   if (chosen === t.id) {
     h += '<div class="body">';
     if (t.note) h += `<p>${esc(t.note)}</p>`;
