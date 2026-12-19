@@ -92,13 +92,23 @@ const YURA = 'Yura, 16 Dec 18:24: «ты должен форсировать р�
  * busy: {id: reasons} from the record (plan-live's busy.json), or null when it could not be read (unreadWhy says why).
  * unread: {id: why} for a task whose PRs could not be read (its count is not known unless a builder or a job is seen).
  */
-export function mayABuilderStart({ task, approved = [], paused = [], tasks = [], now = Date.now(), load, cores, busy = {}, unread = {}, unreadWhy = '' }) {
+export const GOV_CPU_LOW_PCT = 55
+export const GOV_CPU_HIGH_PCT = 80
+export const GOV_RAM_AVAIL_MIN_MB = 10240
+
+export function mayABuilderStart({ task, approved = [], paused = [], tasks = [], now = Date.now(), load, cores, busy = {}, unread = {}, unreadWhy = '', busy3, ramAvailMb, pressure }) {
   const t = tasks.find((x) => x.id === task)
   if (!approved.includes(task) || !t) return { ok: false, why: `Task «${task}» is not in Yura's order (yuri.json «approved» and tasks.json). An urgent task goes into the order first (at its place); then a builder.` }
   if (paused.includes(task)) return { ok: false, why: `Task «${task}» is on Hold (yuri.json «paused»): no builder until it is started.` }
   if (t.status === 'done') return { ok: false, why: `Task «${task}» is done: no builder.` }
   const count = busy ?? {}
-  const free = Number.isFinite(load) && Number.isFinite(cores) && load < FREE_SHARE * cores
+  // Prefer Meander v2 Governor metrics (busy3 + RAM + pressure) when supplied; fall back to blind load1 only when unavailable.
+  const hasGov = Number.isFinite(busy3)
+  const ramOk = !Number.isFinite(ramAvailMb) || ramAvailMb >= GOV_RAM_AVAIL_MIN_MB
+  const pressureOk = pressure !== 'cpu' && pressure !== 'ram' && pressure !== 'both'
+  const free = hasGov
+    ? (busy3 < GOV_CPU_LOW_PCT && ramOk && pressureOk)
+    : (Number.isFinite(load) && Number.isFinite(cores) && load < FREE_SHARE * cores)
   const { order, first, turn } = theTurn({ approved, paused, tasks, now, busy: count, free })
   const by = new Map(tasks.map((x) => [x.id, x]))
   const above = order.slice(0, Math.max(0, order.indexOf(task)))
@@ -112,9 +122,17 @@ export function mayABuilderStart({ task, approved = [], paused = [], tasks = [],
     return { ok: false, why: `Task «${task}» is number ${order.indexOf(task) + 1} in Yura's order, and task «${first}» (number ${order.indexOf(first) + 1}) above it does not pass the turn on. Counted: ${counted}. ` +
       `Split «${first}» into parallel parts and give them builders. A hand «full» passes nothing on by itself; a wait for a peer session counts only while the lead's mail to it has no answer: {"why": "<20+ characters>", "peer": "<the session>"}. ${YURA}` }
   }
-  if (task !== first && !(load < LOAD_SHARE * cores)) {
-    return { ok: false, why: `Task «${task}» passes the turn on (${countOf(t, now, count).said}), and the 1-minute load is ${Number(load).toFixed(1)} on ${cores} cores, not under 70% (${(LOAD_SHARE * cores).toFixed(1)}): ` +
-      `a builder for it starts only while the cores are free${first ? `; the first task that works is «${first}»` : ''}.` }
+  if (task !== first) {
+    if (hasGov) {
+      if (!(busy3 < GOV_CPU_HIGH_PCT && ramOk && pressureOk)) {
+        const ramStr = Number.isFinite(ramAvailMb) ? `, RAM ${(ramAvailMb / 1024).toFixed(1)} GiB` : ''
+        return { ok: false, why: `Task «${task}» passes the turn on (${countOf(t, now, count).said}), and Meander v2 Governor reports pressure (busy3=${Math.round(busy3)}%${ramStr}, pressure=${pressure ?? 'unknown'}): ` +
+          `a builder for it starts only while CPU busy3 < ${GOV_CPU_HIGH_PCT}%, RAM >= ${GOV_RAM_AVAIL_MIN_MB / 1024} GiB and pressure is ok${first ? `; the first task that works is «${first}»` : ''}.` }
+      }
+    } else if (!(load < LOAD_SHARE * cores)) {
+      return { ok: false, why: `Task «${task}» passes the turn on (${countOf(t, now, count).said}), and the 1-minute load is ${Number(load).toFixed(1)} on ${cores} cores, not under 70% (${(LOAD_SHARE * cores).toFixed(1)}): ` +
+        `a builder for it starts only while the cores are free${first ? `; the first task that works is «${first}»` : ''}.` }
+    }
   }
   return { ok: true }
 }

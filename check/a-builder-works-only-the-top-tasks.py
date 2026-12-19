@@ -18,11 +18,49 @@ the load and asks it:
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
 On its own error the hook refuses and says why (fail-closed): a builder that skips the order is what Yura forbade.
 """
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys, urllib.request
 
 PLAN = os.environ.get("MEANDER_PLAN", "/home/claude/projects/the-crm/inbox/plan")
 READ_ONLY = {"Explore", "Plan", "claude-code-guide", "reviewer", "statusline-setup"}
 RULE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "daemon", "the-turn.mjs")
+MEANDER_URL = os.environ.get("MEANDER_URL", "http://127.0.0.1:9350").rstrip("/")
+TOKEN_CANDIDATES = (
+    os.environ.get("MEANDER_TOKEN_FILE", ""),
+    "/home/claude/projects/meander/app/secrets/agent.token",
+    os.path.expanduser("~/.local/state/meander/agent.token"),
+)
+
+
+def read_governor_hetzner():
+    """Read live Hetzner metrics from Meander v2 Governor; empty dict if unreachable."""
+    tok = ""
+    for path in TOKEN_CANDIDATES:
+        if path and os.path.isfile(path):
+            try:
+                tok = open(path, encoding="utf-8").read().strip()
+                if tok:
+                    break
+            except OSError:
+                pass
+    if not tok:
+        return {}
+    try:
+        req = urllib.request.Request(
+            f"{MEANDER_URL}/api/metrics",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {tok}"},
+        )
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        h = next((x for x in (data.get("hosts") or []) if x.get("host") == "hetzner" and x.get("ok")), None)
+        if not h:
+            return {}
+        return {
+            "busy3": h.get("cpu_avg3_pct"),
+            "ramAvailMb": h.get("ram_avail_mb"),
+            "pressure": h.get("pressure"),
+        }
+    except Exception:
+        return {}
 
 
 def deny(why):
@@ -54,6 +92,9 @@ def main():
             "load": float(os.environ.get("MEANDER_LOAD") or os.getloadavg()[0]),
             "cores": int(os.environ.get("MEANDER_CORES") or os.cpu_count() or 1),
         }
+        # Use Meander v2 Governor metrics when live (skip when tests pin MEANDER_LOAD or disable refresh).
+        if not os.environ.get("MEANDER_LOAD") and os.environ.get("MEANDER_REFRESH") != "false":
+            plan.update(read_governor_hetzner())
         node = shutil.which("node") or "/usr/bin/node"
         done = subprocess.run([node, RULE], input=json.dumps(plan), capture_output=True, text=True, timeout=20)
         if done.returncode != 0:

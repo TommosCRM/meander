@@ -140,4 +140,15 @@ describe("a builder may start", () => {
     expect(mayABuilderStart({ ...plan(tasks, { paused: ["b"] }), task: "b" }).why).toContain("paused");
     expect(mayABuilderStart({ ...plan([t("a", { status: "done" }), t("b")]), task: "a" }).why).toContain("done");
   });
+
+  it("uses Meander v2 Governor metrics (busy3, RAM, pressure) over blind load1 when provided", () => {
+    const ONE = [{ kind: "builder", n: 1, since: NOW, text: "builder a1 since 18:00" }];
+    // load1=6.2 would be refused by blind load1 rules, but Governor says busy3=43% and 33 GiB RAM free!
+    expect(mayABuilderStart({ ...plan([t("a"), t("b")], { load: 6.2, busy: { a: ONE }, busy3: 43, ramAvailMb: 33_000, pressure: "ok" }), task: "b" })).toEqual({ ok: true });
+    expect(mayABuilderStart({ ...plan(tasks, { load: 6.2, busy, busy3: 43, ramAvailMb: 33_000, pressure: "ok" }), task: "a" })).toEqual({ ok: true });
+    // High busy3 or low RAM or pressure != ok refuses task above first
+    expect(mayABuilderStart({ ...plan(tasks, { load: 2.0, busy, busy3: 82, ramAvailMb: 33_000, pressure: "ok" }), task: "a" }).why).toContain("Governor");
+    expect(mayABuilderStart({ ...plan(tasks, { load: 2.0, busy, busy3: 40, ramAvailMb: 8_000, pressure: "ok" }), task: "a" }).why).toContain("Governor");
+    expect(mayABuilderStart({ ...plan(tasks, { load: 2.0, busy, busy3: 40, ramAvailMb: 33_000, pressure: "cpu" }), task: "a" }).why).toContain("Governor");
+  });
 });
