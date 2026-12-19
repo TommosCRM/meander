@@ -6,7 +6,7 @@ import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
 import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf } from './the-pause.mjs'
-import { busyReasons, stoppedAtOf, peerWait, readPeerMail } from './busy.mjs'
+import { busyReasons, stoppedAtOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
@@ -113,7 +113,18 @@ const of = n => {
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 // The command lines of this box, for the merge jobs the lead armed (busy.mjs armedJob).
 const cmdlines = []
-const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => { try { const a = readFileSync('/proc/' + p + '/cmdline', 'utf8'); if (/merge|arm/.test(a)) cmdlines.push(a.replace(/\0/g, ' ').trim()); return /tsc|vitest|review-before-push|eslint|playwright/.test(a) ? [readlinkSync('/proc/' + p + '/cwd')] : [] } catch { return [] } })
+const workProcs = []
+const cwds = readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap(p => {
+  try {
+    const cmd = readFileSync('/proc/' + p + '/cmdline', 'utf8').replace(/\0/g, ' ').trim()
+    if (/merge|arm/.test(cmd)) cmdlines.push(cmd)
+    if (!WORK_PROC.test(cmd)) return []
+    let cwd = ''
+    try { cwd = readlinkSync('/proc/' + p + '/cwd') } catch {}
+    workProcs.push({ cmd, cwd })
+    return cwd ? [cwd] : []
+  } catch { return [] }
+})
 const runsIn = d => cwds.some(c => c === d || c.startsWith(d + '/'))
 // 18 Dec 2026, Yura: «нужно более системно… пусть он сам узнает эту сессию». A peer session's work on a task is learned from the
 // record, never written by hand: the worktree of a branch of the task's open PR, or a worktree whose folder or branch the task's own
@@ -241,7 +252,8 @@ for (const t of live) {
   const recordWaits = !sIn || pIn.unread || pIn.red ? [] : sIn.nightly ? ['ночной прогон ' + sIn.nightly] : sIn.mail ? ['письмо от ' + sIn.mail.from] : []
   const peerName = typeof t.full?.peer === 'string' ? t.full.peer.trim() : ''
   const peer = peerName && C.mailDir ? peerWait(t, Date.now(), readPeerMail({ exists: existsSync, list: readdirSync, head: p => readFileSync(p, 'utf8').slice(0, 600) }, C.mailDir, C.leadMailbox ?? 'tommos-dev', peerName)) : null
-  busyNow[t.id] = busyReasons({ builder: workersSeenNow.get(t.id) ?? null, ps, deploys: dep ? deploys : [], procs: cmdlines, waits: recordWaits, peer: peer ?? (at.has('сессия') ? { kind: 'peer', text: 'a peer session works in its worktree (learned from the record)' } : null) })
+  const taskDirs = [...new Set([...(t.trees ?? []), ...(t.dirs ?? []), ...learnedTrees(t), ...(workersSeenNow.get(t.id)?.dirs ?? [])])]
+  busyNow[t.id] = busyReasons({ builder: workersSeenNow.get(t.id) ?? null, ps, deploys: dep ? deploys : [], procs: cmdlines, waits: recordWaits, peer: peer ?? (at.has('сессия') ? { kind: 'peer', text: 'a peer session works in its worktree (learned from the record)' } : null), dirs: taskDirs, workProcs })
   if (!busyNow[t.id].length) {
     // A PR of the task GitHub did not answer, or the deploys not read while a merged PR waits for its deploy: its count is not known.
     const notRead = [...new Set([...(t.prs ?? []), ...joinedNow(t)].map(x => prRef(x, C.repo).n).filter(Boolean))].filter(n => !data[n])

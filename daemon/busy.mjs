@@ -32,18 +32,40 @@ export function armedJob(n, procs) {
   return c ? (c.trim().split(/\s+/).find(w => /merge|arm/.test(w)) ?? c.trim()).split('/').pop() : null
 }
 
+/** A review / judge / check process running inside a task's worktree (matched by cwd or cmdline path). */
+export const WORK_PROC = /(review-before-push|the-fast-judges|\bclaude\s+-p\b|vitest|\btsc\b|eslint|playwright)/
+export function worktreeProc(dirs, procEntries) {
+  const clean = (dirs ?? []).filter(d => typeof d === 'string' && d.length > 1)
+  if (!clean.length || !(procEntries ?? []).length) return null
+  for (const p of procEntries) {
+    const cmd = typeof p === 'string' ? p : String(p?.cmd ?? '')
+    const cwd = typeof p === 'string' ? '' : String(p?.cwd ?? '')
+    if (!cmd || /^\S*\b(grep|rg|ps|pgrep)\b/.test(cmd.trim())) continue
+    const m = WORK_PROC.exec(cmd)
+    if (!m) continue
+    const hit = clean.find(d => cwd === d || cwd.startsWith(d + '/') || cmd.includes(d + '/') || cmd.includes(d + ' ') || cmd.endsWith(d))
+    if (hit) {
+      return { proc: m[1].replace(/\s+/g, ' '), tree: hit.split('/').filter(Boolean).pop() || hit }
+    }
+  }
+  return null
+}
+
 /**
  * The reasons the record holds a task busy: [{kind, text, since?, pr?}]; [] when nothing works it.
  * builder: scanWorkers' entry of the task ({from, agents}) or null. ps: the task's PRs as plan-live reads them
  * ({n, state, draft, merged, live, mergedAt, check, review}). deploys: the deploy runs ({status, createdAt}). procs: command lines.
  * waits: what the step in hand waits for by the record (a nightly date, a mail). peer: peerWait's answer.
+ * dirs: the task's worktrees (trees, dirs, learnedTrees, builder dirs). workProcs: [{cmd, cwd}] from /proc.
  */
-export function busyReasons({ builder = null, ps = [], deploys = [], procs = [], waits = [], peer = null } = {}) {
+export function busyReasons({ builder = null, ps = [], deploys = [], procs = [], waits = [], peer = null, dirs = [], workProcs = [] } = {}) {
   const out = []
   // The step in hand waits for something the record will show: a nightly run of a date, a mail not come yet.
   for (const w of waits ?? []) out.push({ kind: 'waits', text: 'waits for ' + w })
   if (peer) out.push(peer)
   if (builder) out.push({ kind: 'builder', n: new Set([...(builder.agents ?? [])].map(shortAgent)).size || 1, since: builder.from, text: 'builder ' + ([...(builder.agents ?? [])].map(shortAgent).join(', ') || '?') + ' since ' + hm(builder.from) })
+  const wp = worktreeProc(dirs, workProcs)
+  if (wp) out.push({ kind: 'review', text: wp.proc + ' in ' + wp.tree })
   for (const p of ps ?? []) {
     if (p.state === 'OPEN' && !p.draft) {
       const g = [['check', p.check], ['review', p.review]].filter(([, r]) => inProgress(r))
