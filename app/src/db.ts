@@ -13,7 +13,19 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { Task, Words } from "./plan";
+import { planLabelsMatch, planOf, type Step, type Task, type TaskPlan, type Words } from "./plan";
+
+export type PlanViolation = { task_id: string; error: string };
+
+export class PlanChangedError extends Error {
+  readonly code = "PLAN_CHANGED";
+  readonly violations: PlanViolation[];
+  constructor(violations: PlanViolation[]) {
+    super(violations.length === 1 ? violations[0]!.error : `PLAN CHANGED (${violations.length} tasks): ${violations.map((v) => `${v.task_id}: ${v.error}`).join("; ")}`);
+    this.name = "PlanChangedError";
+    this.violations = violations;
+  }
+}
 
 export type LeaseKind = "builder" | "build" | "typecheck" | "vitest" | "review" | "deploy" | "merge" | "peer";
 export type SlotKind = "build" | "typecheck" | "vitest" | "review" | "gates";
@@ -135,6 +147,7 @@ export class MeanderDB {
         steps_json TEXT NOT NULL DEFAULT '[]',
         prs_json TEXT NOT NULL DEFAULT '[]',
         left_json TEXT NOT NULL DEFAULT '[]',
+        plan_json TEXT,
         off_screen INTEGER NOT NULL DEFAULT 0,
         raw_json TEXT NOT NULL DEFAULT '{}',
         ord INTEGER NOT NULL DEFAULT 0,
@@ -233,6 +246,11 @@ export class MeanderDB {
         value TEXT NOT NULL
       );
     `);
+    // Additive migration for existing meander.sqlite databases created before immutable task plans.
+    const taskCols = this.db.query("PRAGMA table_info(tasks)").all() as Array<{ name: string }>;
+    if (!taskCols.some((c) => c.name === "plan_json")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN plan_json TEXT;");
+    }
   }
 
   close() {
@@ -249,7 +267,7 @@ export class MeanderDB {
   }
 
   // ---- Tasks ----
-  replaceTasksFromJson(rawTasks: unknown[], parsedTasks: Task[], now: number): { changed: number; total: number } {
+  replaceTasksFromJson(rawTasks: unknown[], parsedTasks: Task[], now: number): { changed: number; total: number; rejected: PlanViolation[] } {
     const rawById = new Map<string, Record<string, unknown>>();
     for (const item of rawTasks) {
       if (item && typeof item === "object") {
@@ -257,53 +275,114 @@ export class MeanderDB {
         if (typeof rec.id === "string" && rec.id) rawById.set(rec.id, rec);
       }
     }
+    const rejected: PlanViolation[] = [];
     const tx = this.db.transaction(() => {
       const keep = new Set<string>();
+      const existingRows = this.db.query("SELECT id, plan_json FROM tasks").all() as Array<{ id: string; plan_json: string | null }>;
+      const existingPlanById = new Map<string, TaskPlan | undefined>();
+      for (const row of existingRows) {
+        const parsed = safeParse<unknown>(row.plan_json, null);
+        existingPlanById.set(row.id, planOf(parsed));
+      }
       const upsert = this.db.query(`
-        INSERT INTO tasks (id, title, status, note, source, explain, check_text, asks_json, steps_json, prs_json, left_json, off_screen, raw_json, ord, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tasks (id, title, status, note, source, explain, check_text, asks_json, steps_json, prs_json, left_json, plan_json, off_screen, raw_json, ord, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title, status = excluded.status, note = excluded.note, source = excluded.source,
           explain = excluded.explain, check_text = excluded.check_text, asks_json = excluded.asks_json,
           steps_json = excluded.steps_json, prs_json = excluded.prs_json, left_json = excluded.left_json,
-          off_screen = excluded.off_screen, raw_json = excluded.raw_json, ord = excluded.ord, updated_at = excluded.updated_at
+          plan_json = excluded.plan_json, off_screen = excluded.off_screen, raw_json = excluded.raw_json,
+          ord = excluded.ord, updated_at = excluded.updated_at
       `);
       let ord = 0;
+      let changed = 0;
       for (const t of parsedTasks) {
         if (!t.id) continue;
         keep.add(t.id);
+        const storedPlan = existingPlanById.get(t.id);
+        const incomingPlan = t.plan;
+        // Once a task has a recorded plan { at, labels }, its plan and step labels are immutable.
+        if (storedPlan) {
+          if (
+            !incomingPlan ||
+            incomingPlan.at !== storedPlan.at ||
+            incomingPlan.labels.length !== storedPlan.labels.length ||
+            incomingPlan.labels.some((l, i) => l !== storedPlan.labels[i])
+          ) {
+            rejected.push({ task_id: t.id, error: `PLAN CHANGED: task «${t.id}» plan (at ${storedPlan.at}) cannot be removed or modified` });
+            ord++;
+            continue;
+          }
+          const check = planLabelsMatch(storedPlan, t.steps);
+          if (!check.ok) {
+            rejected.push({ task_id: t.id, error: `${t.id}: ${check.error}` });
+            ord++;
+            continue;
+          }
+        } else if (incomingPlan) {
+          const check = planLabelsMatch(incomingPlan, t.steps);
+          if (!check.ok) {
+            rejected.push({ task_id: t.id, error: `${t.id}: ${check.error}` });
+            ord++;
+            continue;
+          }
+        }
         const raw = rawById.get(t.id) ?? {};
+        const effectivePlan = storedPlan ?? incomingPlan;
+        const rawOut = effectivePlan ? { ...raw, plan: effectivePlan } : raw;
         upsert.run(
           t.id, t.title, t.status, t.note, t.source, t.explain, t.check,
           JSON.stringify(t.asks), JSON.stringify(t.steps), JSON.stringify(t.prs), JSON.stringify(t.left),
-          raw.offScreen ? 1 : 0, JSON.stringify(raw), ord++, now,
+          effectivePlan ? JSON.stringify(effectivePlan) : null,
+          raw.offScreen ? 1 : 0, JSON.stringify(rawOut), ord++, now,
         );
+        changed++;
       }
       // Remove tasks deleted from tasks.json (so deleted drafts never linger).
-      const existing = this.db.query("SELECT id FROM tasks").all() as { id: string }[];
       const del = this.db.query("DELETE FROM tasks WHERE id = ?");
-      for (const row of existing) if (!keep.has(row.id)) del.run(row.id);
-      return keep.size;
+      for (const row of existingRows) if (!keep.has(row.id)) del.run(row.id);
+      return { changed, total: keep.size };
     });
-    const total = tx();
-    return { changed: total, total };
+    const res = tx();
+    return { ...res, rejected };
+  }
+
+  /** Update a task's steps in SQLite while enforcing immutability of plan.labels after plan.at. */
+  updateTaskSteps(taskId: string, steps: Step[], now = Date.now()): Task | null {
+    const row = this.db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Record<string, unknown> | null;
+    if (!row) return null;
+    const plan = planOf(safeParse<unknown>(row.plan_json as string | null, null));
+    if (plan) {
+      const check = planLabelsMatch(plan, steps);
+      if (!check.ok) throw new PlanChangedError([{ task_id: taskId, error: `${taskId}: ${check.error}` }]);
+    }
+    const raw = safeParse<Record<string, unknown>>(String(row.raw_json), {});
+    const updatedRaw = { ...raw, steps, ...(plan ? { plan } : {}) };
+    this.db.query("UPDATE tasks SET steps_json = ?, raw_json = ?, updated_at = ? WHERE id = ?").run(
+      JSON.stringify(steps), JSON.stringify(updatedRaw), now, taskId,
+    );
+    return this.listTasks().find((t) => t.id === taskId) ?? null;
   }
 
   listTasks(): Task[] {
     const rows = this.db.query("SELECT * FROM tasks WHERE off_screen = 0 ORDER BY ord ASC").all() as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      id: String(r.id),
-      title: String(r.title),
-      status: String(r.status) as Task["status"],
-      note: String(r.note),
-      source: String(r.source),
-      explain: String(r.explain),
-      check: String(r.check_text),
-      asks: safeParse<string[]>(String(r.asks_json), []),
-      steps: safeParse<Task["steps"]>(String(r.steps_json), []),
-      prs: safeParse<number[]>(String(r.prs_json), []),
-      left: safeParse<string[]>(String(r.left_json), []),
-    }));
+    return rows.map((r) => {
+      const plan = planOf(safeParse<unknown>(r.plan_json as string | null, null));
+      return {
+        id: String(r.id),
+        title: String(r.title),
+        status: String(r.status) as Task["status"],
+        note: String(r.note),
+        source: String(r.source),
+        explain: String(r.explain),
+        check: String(r.check_text),
+        asks: safeParse<string[]>(String(r.asks_json), []),
+        steps: safeParse<Task["steps"]>(String(r.steps_json), []),
+        prs: safeParse<number[]>(String(r.prs_json), []),
+        left: safeParse<string[]>(String(r.left_json), []),
+        ...(plan ? { plan } : {}),
+      };
+    });
   }
 
   // ---- Approvals (preserves exact order of all 5 arrays) ----
