@@ -214,11 +214,16 @@ describe("Anti-thrash Governor & Slot Admission", () => {
     expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oGates, hetznerSlots: [], oracleSlots: [], now })).toEqual({ allowed: false, reason: "GATES_RUNNING" });
     expect(admitSlot({ requestedHost: "auto", kind: "vitest", hetzner, oracle: oGates, hetznerSlots: [], oracleSlots: [], now }).host).toBe("hetzner");
 
-    // Oracle supports 2 concurrent collector slots; 3rd denied
+    // Oracle supports 3 concurrent typecheck slots (3 worker dirs), max 2 vitest slots, and 3 total
     const s1: SlotRow = { slot_id: "s1", host: "oracle", kind: "vitest", task_id: "a", worker_id: "w1", pid: null, acquired_at: now, heartbeat_at: now, expires_at: now + 60_000 };
     const s2: SlotRow = { ...s1, slot_id: "s2", worker_id: "w2" };
-    expect(admitSlot({ requestedHost: "oracle", kind: "typecheck", hetzner, oracle, hetznerSlots: [], oracleSlots: [s1], now }).allowed).toBe(true);
-    expect(admitSlot({ requestedHost: "oracle", kind: "typecheck", hetzner, oracle, hetznerSlots: [], oracleSlots: [s1, s2], now }).allowed).toBe(false);
+    const t1: SlotRow = { ...s1, slot_id: "t1", kind: "typecheck", worker_id: "w3" };
+    const t2: SlotRow = { ...t1, slot_id: "t2", worker_id: "w4" };
+    const t3: SlotRow = { ...t1, slot_id: "t3", worker_id: "w5" };
+    expect(admitSlot({ requestedHost: "oracle", kind: "typecheck", hetzner, oracle, hetznerSlots: [], oracleSlots: [s1, s2], now }).allowed).toBe(true);
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle, hetznerSlots: [], oracleSlots: [s1, s2], now }).allowed).toBe(false);
+    expect(admitSlot({ requestedHost: "oracle", kind: "typecheck", hetzner, oracle, hetznerSlots: [], oracleSlots: [t1, t2], now }).allowed).toBe(true);
+    expect(admitSlot({ requestedHost: "oracle", kind: "typecheck", hetzner, oracle, hetznerSlots: [], oracleSlots: [t1, t2, t3], now }).allowed).toBe(false);
 
     // Hetzner refuses new build below 8 GiB free RAM
     const lowRam = baseHost({ ts: now, ram_avail_mb: 6_000 });

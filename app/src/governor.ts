@@ -38,8 +38,8 @@ export const GOVERNOR_DEFAULTS = {
   perTaskCooldownMs: 5 * 60_000,
   // Hetzner & Oracle slot quotas
   hetznerSlots: { build: 1, typecheck: 2, vitest: 2, review: 1, gates: 2 } satisfies Record<SlotKind, number>,
-  oracleMaxLoad: 3.0, // 75% of 4 cores
-  oracleSlots: { build: 0, typecheck: 2, vitest: 2, review: 0, gates: 3 } satisfies Record<SlotKind, number>,
+  oracleMaxLoad: 3.2, // 80% of 4 cores (gates_running still strictly blocks collectors)
+  oracleSlots: { build: 0, typecheck: 3, vitest: 2, review: 0, gates: 3 } satisfies Record<SlotKind, number>,
 };
 
 export type PressureState = "ok" | "cpu" | "ram" | "both" | "offline";
@@ -233,8 +233,16 @@ export function admitSlot(input: {
     if (input.kind !== "gates") {
       if (o.gates_running) return { ok: false, reason: "GATES_RUNNING" };
       if (o.load1 >= GOVERNOR_DEFAULTS.oracleMaxLoad) return { ok: false, reason: `HIGH_LOAD:${o.load1.toFixed(2)}` };
-      const used = countCombo(input.oracleSlots, ["vitest", "typecheck"]);
-      if (used >= 2) return { ok: false, reason: "Oracle collector slots busy (2/2)" };
+      const tcUsed = countKind(input.oracleSlots, "typecheck");
+      const vtUsed = countKind(input.oracleSlots, "vitest");
+      const used = tcUsed + vtUsed;
+      if (used >= 3) return { ok: false, reason: "Oracle collector slots busy (3/3)" };
+      if (input.kind === "typecheck" && tcUsed >= GOVERNOR_DEFAULTS.oracleSlots.typecheck) {
+        return { ok: false, reason: `Oracle typecheck slots busy (${tcUsed}/${GOVERNOR_DEFAULTS.oracleSlots.typecheck})` };
+      }
+      if (input.kind === "vitest" && vtUsed >= GOVERNOR_DEFAULTS.oracleSlots.vitest) {
+        return { ok: false, reason: `Oracle vitest slots busy (${vtUsed}/${GOVERNOR_DEFAULTS.oracleSlots.vitest})` };
+      }
       return { ok: true, reason: "Oracle free" };
     }
     const gUsed = countKind(input.oracleSlots, "gates");
@@ -401,7 +409,7 @@ export async function probeOracleMetrics(opts: {
   const offline = (error: string): HostMetricRow => ({
     host: "oracle", ts: now, ok: false, error, cores: 4, cpu_pct: 0, cpu_avg3_pct: 0, load1: 0, load5: 0,
     psi_cpu_some: null, psi_mem_some: null, ram_total_mb: 0, ram_avail_mb: 0, swap_total_mb: 0, swap_used_mb: 0,
-    disk_free_gb: null, gates_running: false, slots_total: 2, slots_busy: opts.activeSlots.length,
+    disk_free_gb: null, gates_running: false, slots_total: 3, slots_busy: opts.activeSlots.length,
     verdict: `не отвечает: ${error}`, pressure: "offline", hogs: [],
   });
   try {
@@ -446,14 +454,14 @@ export async function probeOracleMetrics(opts: {
       : (l1 ?? 0) >= GOVERNOR_DEFAULTS.oracleMaxLoad
         ? `высокая нагрузка (${(l1 ?? 0).toFixed(2)}/${cores})`
         : opts.activeSlots.length > 0
-          ? `проверки сборщиков (${opts.activeSlots.length}/2)`
+          ? `проверки сборщиков (${opts.activeSlots.length}/3)`
           : "свободен для проверок";
     return {
       host: "oracle", ts: now, ok: true, error: null, cores, cpu_pct: pct, cpu_avg3_pct: pct,
       load1: Number((l1 ?? 0).toFixed(2)), load5: Number((l5 ?? 0).toFixed(2)),
       psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_total_mb: ramTotalMb, ram_avail_mb: ramAvailMb,
       swap_total_mb: swapTotalMb, swap_used_mb: swapUsedMb, disk_free_gb: diskFreeGb,
-      gates_running: gatesRunning, slots_total: 2, slots_busy: opts.activeSlots.length,
+      gates_running: gatesRunning, slots_total: 3, slots_busy: opts.activeSlots.length,
       verdict, pressure, hogs: [],
     };
   } catch (e) {
