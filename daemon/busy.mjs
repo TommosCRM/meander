@@ -123,6 +123,17 @@ export function readPeerMail(fs, mailDir, lead, peer) {
 }
 
 /**
+ * Resolve a subagent transcript (or a `.output` symlink pointing to one) to its parent session transcript and agent id.
+ * Returns `{ parent, id }` or null if `p` does not resolve to a `<session>/subagents/agent-<id>.jsonl` file.
+ */
+export function subagentParentOf(p, resolveReal = x => x) {
+  let real = String(p ?? '')
+  try { real = resolveReal(real) } catch {}
+  const m = /^(.*)\/([^/]+)\/subagents\/(?:agent-)?([^/]+)\.jsonl$/.exec(real)
+  return m ? { parent: m[1] + '/' + m[2] + '.jsonl', id: m[3] } : null
+}
+
+/**
  * When a session recorded that its agent stopped: the latest notification in the session's transcript (its tail) that names the
  * agent's task-id with a status that ends it (completed, killed, failed, stopped). ms, or null when none. The moment is the line's
  * «timestamp», or the at=… of the event a REPL-mode session wraps it in; a notification with no moment reads as 0 (it ends nothing).

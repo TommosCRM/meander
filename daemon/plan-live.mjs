@@ -1,12 +1,12 @@
 // What really runs now, for the pane «План Tommos». Read only: GitHub (GraphQL, the deploys), the builders' transcripts' age, the worktrees' newest file.
 import { execFile } from 'node:child_process'
-import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync, openSync, readSync, closeSync, renameSync, appendFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSync, readlinkSync, realpathSync, openSync, readSync, closeSync, renameSync, appendFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
 import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf } from './the-pause.mjs'
-import { busyReasons, stoppedAtOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
+import { busyReasons, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
@@ -74,16 +74,16 @@ const kindOf = p => /-front\/[^/]+\/subagents\//.test(p) ? 'front' : 'builder'
 // the session's transcript, <session>.jsonl beside <session>/subagents/) is no builder from that moment (17 Dec: TaskStop).
 const parentTails = new Map()
 const stoppedAt = p => {
-  const m = /^(.*)\/([^/]+)\/subagents\/(?:agent-)?([^/]+)\.jsonl$/.exec(p)
-  if (!m) return null
-  const parent = m[1] + '/' + m[2] + '.jsonl'
+  const ref = subagentParentOf(p, realpathSync)
+  if (!ref) return null
+  const { parent, id } = ref
   if (!parentTails.has(parent)) {
     let s = null
     try { const size = statSync(parent).size, n = Math.min(8e6, size), b = Buffer.alloc(n), fd = openSync(parent, 'r'); try { readSync(fd, b, 0, n, size - n) } finally { closeSync(fd) } s = b.toString('utf8') } catch {}
     parentTails.set(parent, s)
   }
   const tail = parentTails.get(parent)
-  return tail ? stoppedAtOf(tail, m[3]) : null
+  return tail ? stoppedAtOf(tail, id) : null
 }
 const workersSeenNow = scanWorkers({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf, tail: tailOf, stoppedAt }, Date.now(), live.map(t => t.id), { kindOf, briefOf: f => briefPathsOf(f, C.repoDir ?? '') })
 const builders = new Map([...workersSeenNow].map(([id, o]) => [id, o.from]))
