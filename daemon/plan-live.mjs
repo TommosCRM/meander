@@ -112,7 +112,7 @@ const of = n => {
   // A merge of main into the branch (GitHub's «Update branch») is no work of a builder: it proves no delivery.
   const head = p.commits?.nodes?.[0]?.commit
   const lastAt = /^Merge (branch|remote-tracking branch|pull request)\b/.test(head?.messageHeadline ?? '') ? NaN : Date.parse(head?.committedDate ?? '')
-  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, inQueue: !!p.mergeQueueEntry, mergeQueueState: p.mergeQueueEntry?.state ?? null, check: last('check'), review: last('review'), ciV2, semanticReview: last('semantic-review') }
+  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, inQueue: !!p.mergeQueueEntry, mergeQueueState: p.mergeQueueEntry?.state ?? null, mergeQueuePosition: p.mergeQueueEntry?.position ?? null, check: last('check'), review: last('review'), ciV2, semanticReview: last('semantic-review') }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 // The command lines of this box, for the merge jobs the lead armed (busy.mjs armedJob).

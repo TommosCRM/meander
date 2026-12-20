@@ -340,7 +340,7 @@ describe("busyReasons recognizes GitHub Merge Queue and CI v2 checks", () => {
   it("marks an open PR busy when in merge queue, or when ciV2 / semanticReview is running or queued", async () => {
     const { busyReasons } = await import("../../daemon/busy.mjs");
     expect(busyReasons({ ps: [{ n: 3865, state: "OPEN", draft: false, inQueue: true, mergeQueueState: "QUEUED" }] })).toEqual([
-      { kind: "gates", pr: 3865, text: "PR #3865 in merge queue (queued)" },
+      { kind: "gates", pr: 3865, text: "PR #3865 in the merge queue (queued)" },
     ]);
     expect(busyReasons({ ps: [{ n: 3869, state: "OPEN", draft: false, ciV2: { status: "IN_PROGRESS" } }] })).toEqual([
       { kind: "gates", pr: 3869, text: "PR #3869 in check (ci-v2 in_progress)" },
@@ -349,5 +349,26 @@ describe("busyReasons recognizes GitHub Merge Queue and CI v2 checks", () => {
       { kind: "gates", pr: 3870, text: "PR #3870 in check (semantic-review queued)" },
     ]);
     expect(busyReasons({ ps: [{ n: 3871, state: "OPEN", draft: false, ciV2: { status: "COMPLETED" }, check: { status: "COMPLETED" } }] })).toEqual([]);
+  });
+});
+
+// 20 Dec 2026: a PR that waits its turn in GitHub's merge queue (no run of its own yet) waits for the queue, not for a person.
+describe("a PR in the merge queue makes its task busy, in any state of the queue", () => {
+  it("passes the turn on to the task below and names the PR and its place in the queue", () => {
+    for (const state of ["QUEUED", "AWAITING_CHECKS", "MERGEABLE"]) {
+      const reasons = busyReasons({ ps: [{ n: 3949, state: "OPEN", draft: false, inQueue: true, mergeQueueState: state, mergeQueuePosition: 5, check: { status: "COMPLETED", conclusion: "SUCCESS" } }] });
+      expect(busySaid(reasons)).toBe("busy: PR #3949 in the merge queue (position 5, " + state.toLowerCase() + ")");
+      const busy = { top: reasons, lower: [] };
+      expect(mayABuilderStart({ ...plan([t("top"), t("lower")]), busy, task: "lower" })).toEqual({ ok: true });
+      expect(theTurn({ ...plan([t("top"), t("lower")]), busy }).turn).toEqual(["top", "lower"]);
+    }
+  });
+
+  it("a PR out of the queue whose gates ended is not busy: it waits for a hand", () => {
+    const out = busyReasons({ ps: [{ n: 3949, state: "OPEN", draft: false, inQueue: false, mergeQueueState: null, mergeQueuePosition: null, check: { status: "COMPLETED", conclusion: "SUCCESS" } }] });
+    expect(out).toEqual([]);
+    const no = mayABuilderStart({ ...plan([t("top"), t("lower")]), busy: { top: out, lower: [] }, task: "lower" });
+    expect(no.ok).toBe(false);
+    expect(no.why).toContain("«top» (1): not busy");
   });
 });
