@@ -84,7 +84,33 @@ let chosen = "";
 let told = "";
 let beat = 0;
 let saying = "";
-let doneOpen = false;
+const FOLD_KEY = "meander.folds";
+const defaultFolds: Record<string, boolean> = {
+  ok: true,
+  hold: true,
+  waits: true,
+  ready: true,
+  done: false,
+  declined: false,
+};
+const loadFolds = (): Record<string, boolean> => {
+  try {
+    const raw = localStorage.getItem(FOLD_KEY);
+    if (!raw) return { ...defaultFolds };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out = { ...defaultFolds };
+    for (const k of Object.keys(defaultFolds)) {
+      if (typeof parsed[k] === "boolean") out[k] = parsed[k];
+    }
+    return out;
+  } catch {
+    return { ...defaultFolds };
+  }
+};
+const saveFolds = () => {
+  try { localStorage.setItem(FOLD_KEY, JSON.stringify(foldsOpen)); } catch {}
+};
+const foldsOpen: Record<string, boolean> = loadFolds();
 const root = document.getElementById("app")!;
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const SPIN = ["◐", "◓", "◑", "◒"];
@@ -374,22 +400,34 @@ function draw() {
     h += drawFeed(v);
   } else {
     h += drawLeasesAndSlots(v, now, true);
-    const section = (title: string, ids: string[], empty = "") =>
-      `<h2>${title} (${ids.length})</h2>` + (ids.length ? ids.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("") : empty ? `<p class="dim">${empty}</p>` : "");
-    h += section("Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
-    h += section("Hold", s.hold);
-    h += section("Ждёт вашего утверждения", s.waits);
-    h += section("Готово, проверяй", s.ready);
-    h += `<details class="fold"${doneOpen ? " open" : ""} data-fold="done"><summary><h2>Завершено (${s.done.length})</h2></summary>${s.done.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")}</details>`;
-    if (s.declined.length) h += section("Отказано", s.declined);
+    const section = (key: string, title: string, ids: string[], empty = "") => {
+      const open = foldsOpen[key] ?? defaultFolds[key] ?? true;
+      const body = ids.length
+        ? ids.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")
+        : empty ? `<p class="dim">${empty}</p>` : "";
+      return `<details class="fold"${open ? " open" : ""} data-fold="${key}"><summary><h2>${title} (${ids.length})</h2></summary>${body}</details>`;
+    };
+    h += section("ok", "Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
+    if (s.hold.length) h += section("hold", "Hold", s.hold);
+    h += section("waits", "Ждёт вашего утверждения", s.waits);
+    h += section("ready", "Готово, проверяй", s.ready);
+    h += section("done", "Завершено", s.done);
+    if (s.declined.length) h += section("declined", "Отказано", s.declined);
   }
 
   if ("PushManager" in window && "serviceWorker" in navigator && Notification.permission !== "granted") {
     h += '<p><button class="act" data-act="push" data-id="">Включить уведомления</button></p>';
   }
   root.innerHTML = h;
-  const fold = root.querySelector?.('details[data-fold="done"]') as HTMLDetailsElement | null;
-  if (fold) fold.addEventListener("toggle", () => { doneOpen = fold.open; });
+  root.querySelectorAll?.("details[data-fold]").forEach((el) => {
+    const d = el as HTMLDetailsElement;
+    const key = d.dataset.fold ?? "";
+    if (!key) return;
+    d.addEventListener("toggle", () => {
+      foldsOpen[key] = d.open;
+      saveFolds();
+    });
+  });
 }
 
 async function post(path: string, body: unknown) {
