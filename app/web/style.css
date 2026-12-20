@@ -262,7 +262,8 @@ button:disabled { opacity: .5; }
 details.fold > summary {
   cursor: pointer;
   list-style: none;
-  padding: 4px 0;
+  padding: 8px 0;
+  -webkit-tap-highlight-color: transparent;
 }
 details.fold > summary h2 { display: inline; }
 details.fold > summary::before { content: "▸ "; color: var(--dim); }
