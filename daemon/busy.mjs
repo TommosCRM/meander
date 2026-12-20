@@ -4,6 +4,7 @@
 //   - a live builder of the task (record.mjs scanWorkers: a transcript of the lead's or the front's session whose turn has not
 //     ended and that its session has not recorded as stopped, written in the last 3 minutes or silent up to 30 in a tool call);
 //   - an open PR of the task whose gates' verdicts are in progress (check or review queued or running);
+//   - an open PR of the task in GitHub's merge queue, in any state (queued, awaiting checks, mergeable): it waits for the queue;
 //   - a deploy of its merged PR in progress (a deploy run created after the merge that has not completed);
 //   - a merge job of the lead armed for its PR (a process of this box whose command names the PR).
 //   - the step in hand waits for a nightly run of a date or for a mail that has not come;
@@ -69,7 +70,8 @@ export function busyReasons({ builder = null, ps = [], deploys = [], procs = [],
   for (const p of ps ?? []) {
     if (p.state === 'OPEN' && !p.draft) {
       if (p.inQueue) {
-        out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in merge queue (' + String(p.mergeQueueState ?? 'QUEUED').toLowerCase() + ')' })
+        const place = Number.isFinite(p.mergeQueuePosition) ? 'position ' + p.mergeQueuePosition + ', ' : ''
+        out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in the merge queue (' + place + String(p.mergeQueueState ?? 'QUEUED').toLowerCase() + ')' })
       } else {
         const g = [['check', p.check], ['review', p.review], ['ci-v2', p.ciV2], ['semantic-review', p.semanticReview]].filter(([, r]) => inProgress(r))
         if (g.length) out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in check (' + g.map(([k, r]) => k + ' ' + r.status.toLowerCase()).join(', ') + ')' })

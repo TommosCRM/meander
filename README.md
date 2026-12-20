@@ -146,6 +146,8 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   - a live builder of the task (its transcript, as «A builder works» above; a builder whose session recorded it stopped — a
     `completed`, `killed` or `failed` notification of its task-id in `<session>.jsonl` — is no builder from that moment);
   - an open PR of the task whose gates (check, review) are queued or running;
+  - an open PR of the task in GitHub's merge queue, in any state (queued, awaiting checks, mergeable): it waits for the queue,
+    not for a person; the reason names its place («PR #N in the merge queue (position P, queued)»);
   - a deploy run of its merged PR that has not completed;
   - a merge job armed for its PR (a process whose command is a merge or arm script and names the PR);
   - the step in hand waits for a nightly run of a date or for a mail that has not come;
