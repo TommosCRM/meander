@@ -53,6 +53,12 @@ export function ownSteps(t, joined, closed, now = Date.now(), repo = '') {
 /** The task a transcript is about: its first user message names «task: <id>» (the first line, or a line of its own). */
 export function agentTaskOf(firstLine) { return agentTasksOf(firstLine)[0] ?? null }
 
+/** The line of a transcript's first bytes that holds the builder's brief: the first message of a person. Claude Code 2.1.355 writes
+ * service lines («attachment») before it (22 Dec: a live builder was counted as nobody). With no such line, the first line. */
+export function briefLineOf(head) {
+  const lines = String(head).split('\n')
+  return lines.find(l => /"type":"user"/.test(l) && /"message":/.test(l)) ?? lines[0]
+}
 /** Every task a brief names: «task: a» or «task: a, b» (a builder that serves two tasks). */
 export function agentTasksOf(firstLine) {
   let c
