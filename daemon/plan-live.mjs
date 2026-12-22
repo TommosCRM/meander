@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
 import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
-import { briefPathsOf } from './the-pause.mjs'
+import { briefPathsOf, withFolders } from './the-pause.mjs'
 import { busyReasons, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
@@ -15,7 +15,8 @@ const DIR = C.planDir, T = C.taskOutputs
 const STATE = C.stateDir ?? joinPath(homedir(), '.local/state/meander')
 const readJson = (p, d) => { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return d } }
 const run = (cmd, args) => new Promise(ok => execFile(cmd, args, { timeout: 20000, maxBuffer: 4e6 }, (e, out) => ok(e && !out ? null : out)))
-let tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8'))
+// A folder of «trees» or «dirs» may be a bare name: read as that folder beside the repository. Never written back: each write below edits the file's own text.
+let tasks = withFolders(JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')), C.repoDir)
 let approved = [], paused = []
 try { const y = JSON.parse(readFileSync(DIR + '/' + C.approvalsFile, 'utf8')); approved = y.approved ?? []; paused = y.paused ?? [] } catch {}
 // A builder is a Claude Code Agent run whose first prompt line is «task: <id>»: a transcript (or a task output) written in the last 3 minutes. Only the first line and the mtime are read.
@@ -61,7 +62,7 @@ if (cand.length) {
   try { if (headsChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(headsFile, JSON.stringify(heads)) } } catch {}
   for (const t of cand) { const why = reopenWhy(t, { agents, prs: recent }); if (why) reopened.push({ id: t.id, line: reopenLine(why) }) }
 }
-try { if (reopened.length) { const f = DIR + '/tasks.json'; const out = markReopened(readFileSync(f, 'utf8'), reopened); writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f); tasks = JSON.parse(out) } } catch {}
+try { if (reopened.length) { const f = DIR + '/tasks.json'; const out = markReopened(readFileSync(f, 'utf8'), reopened); writeFileSync(f + '.tmp', out); renameSync(f + '.tmp', f); tasks = withFolders(JSON.parse(out), C.repoDir) } } catch {}
 const live = tasks.filter(t => approved.includes(t.id) && t.status !== 'done')
 // A run of a task begins when the daemon first sees it running and ends when it is done: a PR merged before it is no proof of it.
 const runsFile = joinPath(STATE, 'runs.json')

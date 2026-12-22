@@ -1,3 +1,7 @@
+// NOT RUN since Meander v2 (19 Dec 2026): the one guard is governorLoop of app/src/main.ts (meander.service); meander-cores.service is
+// disabled, and two guards on one cores.json would fight. Its order, its places and its owners are main.ts's own, by import
+// (the-pause.mjs); its thresholds, cooldowns and thaws are the old ones: main.ts alone holds the rules of 22 Dec about them.
+//
 // The cores of the box, for the plan pane, every 5 seconds (Yuri, 1 Dec 14:54: the next task starts when more than half of
 // the cores are free; the lowest running one stands when more than 80% are busy). It does the standing itself: SIGSTOP
 // on the heavy processes (tests, types, builds) of the lowest task in Yuri's order, SIGCONT when the cores free. It
@@ -6,7 +10,7 @@ import { readFileSync, writeFileSync, readdirSync, readlinkSync, existsSync } fr
 import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import { theTurn } from './the-turn.mjs'
-import { ownerOf, pickToPause, looseProcs, holdsABoxLock } from './the-pause.mjs'
+import { ownerOf, pickToPause, looseProcs, holdsABoxLock, placesOf, whereOf, worktreesOf } from './the-pause.mjs'
 // MEANDER_CORES_DRY=1: a dry run that freezes and frees nothing (for a look at what it would do; cores.json says «dry»).
 const DRY = process.env.MEANDER_CORES_DRY === '1'
 // The settings of this box (~/.config/meander/config.json, or MEANDER_CONFIG); the plan's folder of Tommos when there is none.
@@ -18,16 +22,15 @@ const sample = () => { const c = readFileSync('/proc/stat', 'utf8').split('\n')[
 const hm = () => new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
 let prev = sample(); const hist = []; let state = { stopped: [], log: [] }
 try { const o = JSON.parse(readFileSync(OUT, 'utf8')); state = { stopped: o.stopped ?? [], log: o.log ?? [] } } catch {}
-let branches = new Map(), branchesAt = 0, lastAct = 0
+let branches = worktreesOf(''), branchesAt = 0, lastAct = 0
 // The worktrees of the repository (branch to folder), read every 2 minutes. Whose a branch is comes from plan-live.mjs (where.json:
 // the open PRs' branches, the PRs, the worktrees the live builders' briefs name): no read of GitHub here (17 Dec: the guard's own
 // GraphQL read broke on «tommos-site#389» and on the rate limit, and every builder's tests stood as «no task»).
 const worktrees = () => {
   if (Date.now() - branchesAt < 120000) return branches
-  branchesAt = Date.now(); const m = new Map()
-  try { const out = execFileSync('git', ['-C', REPO_DIR, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })
-    let path = null; for (const l of out.split('\n')) { if (l.startsWith('worktree ')) path = l.slice(9); if (l.startsWith('branch ')) m.set(l.slice(18), path) } } catch {}
-  branches = m; return m
+  branchesAt = Date.now(); branches = worktreesOf('')
+  try { branches = worktreesOf(execFileSync('git', ['-C', REPO_DIR, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })) } catch {}
+  return branches
 }
 const whereNow = () => { try { return JSON.parse(readFileSync(STATE + '/where.json', 'utf8')) } catch { return {} } }
 // The command lines of a process and its parents, up to 12: a script of the lead names its PR there («merge-with-the-lock.sh 3750»).
@@ -41,7 +44,7 @@ const procs = () => readdirSync('/proc').filter(p => /^[0-9]+$/.test(p)).flatMap
   const st = readFileSync('/proc/' + p + '/status', 'utf8'); if (!/^Uid:\s+1000\b/m.test(st)) return []; const ppid = Number(st.match(/^PPid:\s+(\d+)/m)?.[1] ?? 0); let parent = ''; try { parent = readFileSync('/proc/' + ppid + '/cmdline', 'utf8').replace(/\0/g, ' ') } catch {}
   return [{ pid: Number(p), cwd: readlinkSync('/proc/' + p + '/cwd'), cmd: a.slice(0, 100), ...chainOf(Number(p)) }] } catch { return [] } })
 const order = () => { try { const tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')); const y = JSON.parse(readFileSync(DIR + '/yuri.json', 'utf8'))
-  const by = new Map(tasks.map(t => [t.id, t])); return (y.approved ?? []).filter(id => by.get(id)?.status === 'running' && !(y.paused ?? []).includes(id)).map(id => by.get(id)) } catch { return [] } }
+  return placesOf({ tasks, approved: y.approved ?? [], paused: y.paused ?? [] }) } catch { return [] } }
 // The turn is Yura's one rule (daemon/the-turn.mjs, the same the hook of Agent reads; Yura, 16 Dec 13:25 and 18:24): the order up
 // to and including the first task that neither waits for him nor writes a fresh «full». No fixed width. The load is not read
 // here: the 80%-for-3-minutes pause below holds the cores; the hook reads the 70% load when a builder starts.
@@ -66,14 +69,14 @@ setInterval(() => {
   hist.push(busy); if (hist.length > 36) hist.shift()
   const avg = n => hist.slice(-n).reduce((a, b) => a + b, 0) / Math.min(n, hist.length)
   const busy1 = avg(12), busy3 = avg(36)
-  const tasks = order(), wt = worktrees(), ps = procs(), w = whereNow()
+  const places = order(), tasks = places.map(x => x.t), wt = worktrees(), ps = procs(), w = whereNow()
   let all = []; try { all = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')) } catch {}
-  const where = { tasks: all.map(t => ({ id: t.id, dirs: [...(t.trees ?? []), ...(t.dirs ?? [])] })), dirs: w.dirs ?? {}, prs: w.prs ?? {}, branches: w.branches ?? {}, worktrees: wt }
+  const where = whereOf({ tasks: all, record: w, worktrees: wt, repoDir: REPO_DIR })
   // The deploy's smoke and the gates' runners are never paused (lead, 7 Dec 18:27: a frozen smoke leaves production unread).
   const owned = ps.filter(p => !p.cwd.startsWith('/home/claude/actions-runner')).map(p => ({ ...p, task: ownerOf(p, where) }))
   const heavyOf = t => owned.filter(p => p.task === t.id)
   const loose = owned.filter(p => !p.task || !tasks.some(t => t.id === p.task))
-  const running = [...tasks.map((t, i) => ({ t, i, ps: heavyOf(t) })), { t: { id: 'no-task', title: 'Процессы без задачи' }, i: 999, ps: loose }].filter(x => x.ps.length)
+  const running = [...places.map(({ t, i }) => ({ t, i, ps: heavyOf(t) })), { t: { id: 'no-task', title: 'Процессы без задачи' }, i: 999, ps: loose }].filter(x => x.ps.length)
   let verdict = 'ядра в норме'
   // A plan it cannot read freezes and frees nothing by the order (fail-open for the guard; the hook is the one that refuses).
   const got = turnNow(), read = got ?? lastRead ?? { turn: [], first: null }; if (got) lastRead = got

@@ -5,6 +5,51 @@
 // task went on: it never paused «the first task of the turn», which was the lower one, and it could not tell whose a process was
 // (its own GraphQL read of the PRs broke on «tommos-site#389» and on the rate limit), so a builder's tests stood as «no task».
 
+/** The folder a task's «trees» or «dirs» names: a whole path as it is; a bare name («wt-invoice-no-pdf») is that folder beside the repository. */
+const folderOf = (d, repoDir) => !d || d.startsWith('/') || !repoDir ? d : repoDir.replace(/\/+$/, '').replace(/\/[^/]+$/, '') + '/' + d
+/** The tasks with each folder of their «trees» and «dirs» as a whole path. */
+export const withFolders = (tasks, repoDir) => tasks.map(t => ({ ...t, ...(t.trees ? { trees: t.trees.map(d => folderOf(d, repoDir)) } : {}), ...(t.dirs ? { dirs: t.dirs.map(d => folderOf(d, repoDir)) } : {}) }))
+
+/** «git worktree list --porcelain»: branches: branch to folder; heads: commit to folder (a commit two worktrees stand on names neither). */
+export function worktreesOf(text) {
+  const branches = new Map(), heads = new Map(), twice = new Set()
+  for (const b of String(text).split('\n\n')) {
+    const path = b.match(/^worktree (.+)$/m)?.[1], head = b.match(/^HEAD ([0-9a-f]{40})$/m)?.[1], branch = b.match(/^branch refs\/heads\/(.+)$/m)?.[1]
+    if (!path) continue
+    if (branch) branches.set(branch, path)
+    if (head) { if (heads.has(head)) twice.add(head); heads.set(head, path) }
+  }
+  for (const h of twice) heads.delete(h)
+  return { branches, heads }
+}
+
+/** What ownerOf reads. tasks: tasks.json; record: where.json of plan-live; worktrees: worktreesOf's answer; repoDir: the repository. */
+export const whereOf = ({ tasks = [], record = {}, worktrees, repoDir }) => ({
+  tasks: withFolders(tasks, repoDir).map(t => ({ id: t.id, dirs: [...(t.trees ?? []), ...(t.dirs ?? [])] })),
+  dirs: record.dirs ?? {}, prs: record.prs ?? {}, branches: record.branches ?? {}, worktrees: worktrees?.branches, heads: worktrees?.heads,
+})
+
+/**
+ * The place of each task in the order: [{t, i}]. The order is the one of the turn (the-turn.mjs): approved, minus Hold, minus done,
+ * whatever the status word is: on 22 Dec 22:29 the chat, worked at place 4, was still «new», and its review stood frozen as «no task».
+ * Place 0 is never frozen: the first task in work (status «running»), and each task above it.
+ */
+export function placesOf({ tasks = [], approved = [], paused = [] }) {
+  const by = new Map(tasks.map(t => [t.id, t]))
+  const order = approved.filter(id => by.has(id) && by.get(id).status !== 'done' && !paused.includes(id)).map(id => by.get(id))
+  const one = Math.max(0, order.findIndex(t => t.status === 'running'))
+  return order.map((t, n) => ({ t, i: Math.max(0, n - one) }))
+}
+
+/**
+ * The frozen processes that stand under another name than their task's (frozen as «no-task» before their task was known): each goes
+ * to its task, and stays frozen only when that task stands frozen itself. members: {frozen task: [{pid, task}]}, all that its cgroup
+ * holds; order: the ids of the order. A process of no task, or of a task out of the order, stays where it is.
+ */
+export const movesOf = ({ stopped, members, order }) => stopped.flatMap(s => (members[s.task] ?? [])
+  .filter(m => m.task && m.task !== s.task && order.includes(m.task))
+  .map(m => ({ pid: m.pid, from: s.task, to: m.task, frozen: stopped.some(x => x.task === m.task) })))
+
 /** Every folder a path lies in or is. */
 const under = (cwd, d) => !!d && (cwd === d || cwd.startsWith(d.replace(/\/$/, '') + '/'))
 // A script of the lead that names a PR: «merge-with-the-lock.sh 3750», «scripts/merge 3750», «arm-3701.sh», «gh pr merge 3750».
@@ -13,18 +58,27 @@ const PR_IN = /(?:merge[\w.-]*|arm[\w.-]*|review[\w.-]*|deploy[\w.-]*|gate[\w.-]
 /**
  * The task a heavy process works for, or null (no task). p: {cwd, chain: the command lines of it and its parents}.
  * where: {tasks: [{id, dirs}] (trees and dirs of tasks.json), dirs: {path: id} (the worktrees the live builders' briefs name),
- *         prs: {n: id} (every PR the record joined to a task), branches: {branch: id} (the open PRs' heads), worktrees: Map branch to path}.
+ *         prs: {n: id} (every PR the record joined to a task), branches: {branch: id} (the open PRs' heads), worktrees: Map branch to path,
+ *         heads: Map commit to path} (whereOf makes it).
  * p.cwds: the folders of its parents. In order, for its folder and then its parents': a folder of the task; a worktree a builder's
- * brief names; the worktree of an open PR's branch; a worktree «wt-<id>». Then a worktree or a PR a command of its chain names.
+ * brief names; the worktree of an open PR's branch; a worktree «wt-<id>». Then the worktree that stands on a commit its folders or its
+ * commands name; then a worktree or a PR a command of its chain names.
  */
 export function ownerOf(p, where) {
   // Its own folder first, then its parents' (a review's sandbox runs under the worktree's review-before-push).
-  for (const cwd of [p.cwd ?? '', ...(p.cwds ?? [])]) {
+  const byFolders = (cwds) => { for (const cwd of cwds) {
     for (const t of where.tasks ?? []) if ((t.dirs ?? []).some(d => under(cwd, d))) return t.id
     for (const [d, id] of Object.entries(where.dirs ?? {})) if (under(cwd, d)) return id
     for (const [b, id] of Object.entries(where.branches ?? {})) { const d = where.worktrees?.get?.(b); if (d && under(cwd, d)) return id }
     // A worktree named for its task: «wt-<id>» (the lead's way of naming them).
     for (const t of where.tasks ?? []) if (cwd.split('/').some(s => s === 'wt-' + t.id)) return t.id
+  } return null }
+  const own = byFolders([p.cwd ?? '', ...(p.cwds ?? [])])
+  if (own) return own
+  // A review's reader runs in «…/sandbox/review-<commit>/review». Its parents name the worktree; when they are gone, the commit still does.
+  for (const s of [p.cwd ?? '', ...(p.cwds ?? []), ...(p.chain ?? [])]) for (const [sha] of String(s).matchAll(/\b[0-9a-f]{40}\b/g)) {
+    const d = where.heads?.get?.(sha), id = d ? byFolders([d]) : null
+    if (id) return id
   }
   for (const c of p.chain ?? []) {
     for (const d of Object.keys(where.dirs ?? {})) if (c.includes(d + '/') || c.endsWith(d) || c.includes(d + ' ')) return where.dirs[d]
