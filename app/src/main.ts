@@ -20,7 +20,7 @@ import { theApp } from "./server";
 import { theConfig } from "./config";
 import type { MemHog } from "./db";
 import {
-  decideGovernor, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
+  decideGovernor, factsOfProcess, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
   scanHeavyProcessesForTask, scanTopMemoryHogs, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
 import {
@@ -29,7 +29,7 @@ import {
 } from "./memory-guardian";
 import type { APush } from "./push-rule";
 import { theTurn } from "../../daemon/the-turn.mjs";
-import { holdsABoxLock, looseProcs, ownerOf } from "../../daemon/the-pause.mjs";
+import { holdsABoxLock, looseProcs, movesOf, ownerOf, placesOf, whereOf, worktreesOf } from "../../daemon/the-pause.mjs";
 
 const APP_ROOT = join(import.meta.dir, "..");
 const REPO_ROOT = join(APP_ROOT, "..");
@@ -127,6 +127,7 @@ let lastVerdict = "ядра в норме";
 let lastTurnIds: string[] = [];
 let lastFirst: string | null = null;
 let lastGlobalActionAt = 0;
+let lastGlobalAction: "freeze" | "unfreeze" | null = null;
 const lastTaskActionAt: Record<string, number> = {};
 let govLog: { at: string; text: string }[] = [];
 let stopped: StoppedEntry[] = [];
@@ -136,24 +137,17 @@ try {
   if (Array.isArray(prevCores.log)) govLog = prevCores.log.slice(-12);
 } catch {}
 
-let cachedBranches = new Map<string, string>();
+let cachedWorktrees: { branches: Map<string, string>; heads: Map<string, string> } = worktreesOf("");
 let branchesAt = 0;
 const readWorktrees = () => {
-  if (Date.now() - branchesAt < 120_000) return cachedBranches;
+  if (Date.now() - branchesAt < 120_000) return cachedWorktrees;
   branchesAt = Date.now();
-  const m = new Map<string, string>();
+  cachedWorktrees = worktreesOf("");
   try {
     const p = Bun.spawnSync(["git", "-C", REPO_DIR, "worktree", "list", "--porcelain"], { stdout: "pipe", stderr: "ignore" });
-    if (p.exitCode === 0) {
-      let wt = "";
-      for (const line of new TextDecoder().decode(p.stdout).split("\n")) {
-        if (line.startsWith("worktree ")) wt = line.slice(9);
-        if (line.startsWith("branch ")) m.set(line.slice(18), wt);
-      }
-    }
+    if (p.exitCode === 0) cachedWorktrees = worktreesOf(new TextDecoder().decode(p.stdout));
   } catch {}
-  cachedBranches = m;
-  return m;
+  return cachedWorktrees;
 };
 
 const readWhere = (): Record<string, unknown> => {
@@ -185,6 +179,10 @@ const cgroupSignal = (pids: number[], mode: "freeze" | "unfreeze", task: string)
   } else {
     try { writeFileSync(`${cg}/cgroup.freeze`, "0"); } catch {}
   }
+};
+/** Every process a frozen task's cgroup holds, its light children too. */
+const frozenIn = (task: string): number[] => {
+  try { return readFileSync(`${cgOf(task)}/cgroup.procs`, "utf8").split("\n").filter(Boolean).map(Number); } catch { return []; }
 };
 const sayGov = (text: string) => { govLog = [...govLog, { at: hm(), text }].slice(-12); };
 
@@ -311,21 +309,15 @@ function governorLoop() {
     words = JSON.parse(readFileSync(join(PLAN, C.approvalsFile), "utf8"));
   } catch {}
 
-  const byId = new Map(rawTasks.map((t) => [t.id, t]));
   const approved = words.approved ?? [];
   const paused = words.paused ?? [];
-  const ordered = approved.filter((id) => byId.get(id)?.status === "running" && !paused.includes(id)).map((id) => byId.get(id)!);
-  const w = readWhere();
-  const wt = readWorktrees();
-  const where = {
-    tasks: rawTasks.map((t) => ({ id: t.id, dirs: [...(t.trees ?? []), ...(t.dirs ?? [])] })),
-    dirs: (w.dirs ?? {}) as Record<string, string>,
-    prs: (w.prs ?? {}) as Record<string, string>,
-    branches: (w.branches ?? {}) as Record<string, string>,
-    worktrees: wt,
-  };
+  const places = placesOf({ tasks: rawTasks, approved, paused }) as Array<{ t: (typeof rawTasks)[number]; i: number }>;
+  const ordered = places.map((x) => x.t);
+  const where = whereOf({ tasks: rawTasks, record: readWhere(), worktrees: readWorktrees(), repoDir: REPO_DIR });
+  // A frozen process whose owner the record no longer names (its builder ended) keeps the task it was frozen under.
+  const frozenUnder = (pid: number) => stopped.find((s) => s.task !== "no-task" && s.pids.includes(pid))?.task ?? null;
 
-  const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where));
+  const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid));
   const heavyOf = (id: string) => scanned.filter((p) => p.task === id);
   const loose = scanned.filter((p) => !p.task || !ordered.some((t) => t.id === p.task));
 
@@ -351,11 +343,35 @@ function governorLoop() {
   } catch {}
   const inTurn = new Set(turnIds);
 
-  // Drop dead stopped entries
-  stopped = stopped.filter((s) => s.pids.some((pid) => existsSync(`/proc/${pid}`)));
-  // Keep any new heavy child of an already frozen task inside its cgroup
+  // A process frozen before its task was known goes to its task: thawed when that task runs, frozen with it when it stands.
+  const members = Object.fromEntries(stopped.map((s) => [s.task, frozenIn(s.task).map((pid) => {
+    const f = factsOfProcess(pid);
+    return { pid, task: f && ownerOf(f, where) };
+  })]));
+  const moved = new Map<string, { frozen: boolean; pids: number[] }>();
+  for (const m of movesOf({ stopped, members, order: ordered.map((t) => t.id) })) {
+    if (!m.frozen) cgroupSignal([], "unfreeze", m.to); // its cgroup may keep an old freeze
+    if (!DRY_GOVERNOR) try { writeFileSync(`${cgOf(m.to)}/cgroup.procs`, String(m.pid)); } catch { continue; }
+    for (const s of stopped) {
+      if (s.task === m.from) s.pids = s.pids.filter((pid) => pid !== m.pid);
+      if (s.task === m.to && !s.pids.includes(m.pid)) s.pids.push(m.pid);
+    }
+    moved.set(m.to, { frozen: m.frozen, pids: [...(moved.get(m.to)?.pids ?? []), m.pid] });
+  }
+  for (const [id, x] of moved) {
+    const msg = `процессы (${x.pids.length}) нашли свою задачу «${ordered.find((t) => t.id === id)!.title}»: ${x.frozen ? "стоят вместе с ней" : "пауза снята"}`;
+    sayGov(msg);
+    app.emitEvent({ kind: "governor_move", task_id: id, host: "hetzner", actor: "governor", summary: msg, data: { pids: x.pids } });
+  }
+  // Drop dead stopped entries; what their cgroup still holds (light children of a killed process) goes on.
+  stopped = stopped.filter((s) => {
+    const alive = s.pids.some((pid) => existsSync(`/proc/${pid}`));
+    if (!alive) cgroupSignal([], "unfreeze", s.task);
+    return alive;
+  });
+  // Keep any new heavy child of an already frozen task inside its cgroup, but never one that holds a lock of the box
   for (const s of stopped) {
-    const fresh = heavyOf(s.task).map((p) => p.pid).filter((pid) => !s.pids.includes(pid));
+    const fresh = heavyOf(s.task).filter((p) => !s.pids.includes(p.pid) && !holdsABoxLock(p.pids.flatMap(fdsOf))).map((p) => p.pid);
     if (fresh.length) {
       cgroupSignal(fresh, "freeze", s.task);
       s.pids.push(...fresh);
@@ -363,7 +379,7 @@ function governorLoop() {
   }
 
   const runningRows = [
-    ...ordered.map((t, i) => ({ t, i, ps: heavyOf(t.id) })),
+    ...places.map(({ t, i }) => ({ t, i, ps: heavyOf(t.id) })),
     { t: { id: "no-task", title: "Процессы без задачи" }, i: 999, ps: loose },
   ].filter((x) => x.ps.length > 0);
 
@@ -397,7 +413,10 @@ function governorLoop() {
     stopped,
     lastGlobalActionAt,
     lastTaskActionAt,
+    busyNow: cpuAvg(5),
+    lastGlobalAction,
   });
+  if (decision.action !== "none") lastGlobalAction = decision.action;
 
   if (decision.action === "freeze") {
     cgroupSignal(decision.pids, "freeze", decision.task_id);

@@ -35,6 +35,7 @@ export const GOVERNOR_DEFAULTS = {
   psiMemLow: 5,
   // Cooldowns
   globalCooldownMs: 60_000,
+  thawStepMs: 10_000, // from one thaw to the next while the last 10 s stay under cpuLowPct
   perTaskCooldownMs: 5 * 60_000,
   // Hetzner & Oracle slot quotas
   hetznerSlots: { build: 1, typecheck: 2, vitest: 2, review: 1, gates: 2 } satisfies Record<SlotKind, number>,
@@ -132,6 +133,9 @@ export function decideGovernor(input: {
   stopped: StoppedEntry[];
   lastGlobalActionAt: number;
   lastTaskActionAt: Record<string, number>;
+  /** The CPU of the last 10 seconds, and what the last action was: a thaw may follow a thaw quickly. */
+  busyNow?: number;
+  lastGlobalAction?: "freeze" | "unfreeze" | null;
 }): GovernorAction {
   const { now, busy1, busy3, load1, cores, ramAvailMb, pressure, running, stopped, lastGlobalActionAt, lastTaskActionAt } = input;
   const loadRatio = load1 / Math.max(1, cores);
@@ -140,27 +144,34 @@ export function decideGovernor(input: {
 
   // 1. UNFREEZE first whenever CPU pressure is genuinely gone!
   //    Wait: an `order`-frozen task may unfreeze as soon as it is back in turn OR CPU is comfortably idle (< 55%)!
-  if (stopped.length > 0 && canGlobal) {
+  //    By the order, highest first: the top one alone is judged, so a lower one never passes it (22 Dec 22:51: places 2 to 4 were
+  //    inside their 5 minutes, and the lowest was thawed first). The 5 minutes hold a FREEZE after a thaw, never a thaw: with the
+  //    minute after a freeze and the 80/55 band that is the whole guard against flapping.
+  //    A thaw follows a thaw after 10 s when the last 10 s show free cores; a full minute each kept the fourth frozen for 3 more.
+  const canThaw = canGlobal || (input.lastGlobalAction === "unfreeze" && now - lastGlobalActionAt >= GOVERNOR_DEFAULTS.thawStepMs && (input.busyNow ?? 100) < GOVERNOR_DEFAULTS.cpuLowPct);
+  if (stopped.length > 0 && canThaw) {
     const cpuComfortable = busy3 < GOVERNOR_DEFAULTS.cpuLowPct && busy1 < GOVERNOR_DEFAULTS.cpuLowPct && loadRatio < GOVERNOR_DEFAULTS.loadLowRatio;
     const ordered = [...stopped].sort((a, b) => {
       const ia = running.find((r) => r.task_id === a.task)?.orderIndex ?? 998;
       const ib = running.find((r) => r.task_id === b.task)?.orderIndex ?? 998;
       return ia - ib;
     });
-    for (const s of ordered) {
-      if (!canTask(s.task)) continue;
-      const backInTurn = running.find((r) => r.task_id === s.task)?.inTurn ?? true;
-      if (cpuComfortable || (s.why === "order" && backInTurn && busy3 < GOVERNOR_DEFAULTS.cpuFreezeFloorPct)) {
-        return {
-          action: "unfreeze",
-          task_id: s.task,
-          title: s.title,
-          pids: s.pids,
-          reason: cpuComfortable
-            ? `ядра свободны (busy3=${Math.round(busy3)}%, load=${load1.toFixed(2)})`
+    const s = ordered[0]!;
+    const row = running.find((r) => r.task_id === s.task);
+    const taskOne = row?.orderIndex === 0; // the task above it is done, or the order changed: task one never stands frozen
+    const backInTurn = row?.inTurn ?? true;
+    if (taskOne || cpuComfortable || (s.why === "order" && backInTurn && busy3 < GOVERNOR_DEFAULTS.cpuFreezeFloorPct)) {
+      return {
+        action: "unfreeze",
+        task_id: s.task,
+        title: s.title,
+        pids: s.pids,
+        reason: cpuComfortable
+          ? `ядра свободны (busy3=${Math.round(busy3)}%, load=${load1.toFixed(2)})`
+          : taskOne
+            ? `первая в очереди (busy3=${Math.round(busy3)}%)`
             : `вернулась в очередь (busy3=${Math.round(busy3)}%)`,
-        };
-      }
+      };
     }
   }
 
@@ -469,7 +480,27 @@ export async function probeOracleMetrics(opts: {
   }
 }
 
-export function scanHeavyProcessesForTask(ownedTaskFn: (p: { pid: number; cwd: string; cmd: string; chain: string[]; cwds: string[]; pids: number[] }) => string | null): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
+export type ProcessFacts = { pid: number; cwd: string; cmd: string; chain: string[]; cwds: string[]; pids: number[] };
+/** What ownerOf reads of a process: its command and folder, and those of its parents, up to 12; null when it is gone. */
+export function factsOfProcess(pid: number): ProcessFacts | null {
+  try {
+    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").slice(0, 100);
+    const cwd = readlinkSync(`/proc/${pid}/cwd`);
+    const chain: string[] = [], cwds: string[] = [], pids: number[] = [];
+    let cur = pid;
+    for (let k = 0; k < 12 && cur > 1; k++) {
+      try {
+        chain.push(readFileSync(`/proc/${cur}/cmdline`, "utf8").replace(/\0/g, " ").trim());
+        pids.push(cur);
+        if (k > 0) { try { cwds.push(readlinkSync(`/proc/${cur}/cwd`)); } catch {} }
+        cur = Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${cur}/status`, "utf8"))?.[1] ?? 0);
+      } catch { break; }
+    }
+    return { pid, cwd, cmd, chain, cwds, pids };
+  } catch { return null; }
+}
+
+export function scanHeavyProcessesForTask(ownedTaskFn: (p: ProcessFacts) => string | null): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
   const HEAVY = /vitest|\btsc\b|next build|eslint|playwright|review-before-push/;
   const out: Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> = [];
   let entries: string[] = [];
@@ -483,20 +514,9 @@ export function scanHeavyProcessesForTask(ownedTaskFn: (p: { pid: number; cwd: s
       if (/\bagy(?:-auto)?\b|meander-cli\b/.test(a)) continue;
       const st = readFileSync(`/proc/${p}/status`, "utf8");
       if (!/^Uid:\s+1000\b/m.test(st)) continue;
-      const cwd = readlinkSync(`/proc/${p}/cwd`);
-      if (cwd.startsWith("/home/claude/actions-runner")) continue;
-      const chain: string[] = [], cwds: string[] = [], pids: number[] = [];
-      let cur = Number(p);
-      for (let k = 0; k < 12 && cur > 1; k++) {
-        try {
-          chain.push(readFileSync(`/proc/${cur}/cmdline`, "utf8").replace(/\0/g, " ").trim());
-          pids.push(cur);
-          if (k > 0) { try { cwds.push(readlinkSync(`/proc/${cur}/cwd`)); } catch {} }
-          cur = Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${cur}/status`, "utf8"))?.[1] ?? 0);
-        } catch { break; }
-      }
-      const task = ownedTaskFn({ pid: Number(p), cwd, cmd: a.slice(0, 100), chain, cwds, pids });
-      out.push({ pid: Number(p), cwd, cmd: a.slice(0, 100), task, pids });
+      const f = factsOfProcess(Number(p));
+      if (!f || f.cwd.startsWith("/home/claude/actions-runner")) continue;
+      out.push({ pid: f.pid, cwd: f.cwd, cmd: f.cmd, task: ownedTaskFn(f), pids: f.pids });
     } catch {}
   }
   return out;

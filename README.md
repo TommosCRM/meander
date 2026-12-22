@@ -13,7 +13,7 @@ The plan lives in a folder of plain files that Meander reads and writes:
 |---|---|---|
 | `tasks.json` | the lead session | the tasks: id, title, status (`new`, `running`, `blocked`, `done`), note, steps, the questions for the owner, pull requests |
 | the file of approvals (`approvalsFile` in the config) | the owner's presses; `paused` also the daemon's Hold (below) | `approved` (in order), `paused`, `started`, `checked` |
-| `cores.json` | the CPU guard (`daemon/the-cores.mjs`) | how busy the CPU is, and which task it paused |
+| `cores.json` | the CPU guard (`governorLoop` of `app/src/main.ts`; `daemon/the-cores.mjs` is the old one and does not run) | how busy the CPU is, and which task it paused |
 | `presses.jsonl` | the app | one line `{at, text}` for each press that speaks to the lead |
 
 None of these files is in this repository.
@@ -166,7 +166,14 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - When the cores are more than 80% busy for three minutes it pauses the lowest first: the processes of no task, then the lowest
   task of the order up; task one never (Yura, 16 Dec 13:25). A process is a task's by its folder or its parents' (the task's
   `trees`/`dirs`, a worktree a live builder's brief names, an open PR's branch, a folder `wt-<id>`), or by a PR a command of
-  its chain names (`merge-with-the-lock.sh 3750`). `cores.json` names each process of no task: its command and folder.
+  its chain names (`merge-with-the-lock.sh 3750`), or by a commit they name that one worktree stands on (`…/review-<commit>/review`, a
+  reader whose parents are gone). A bare name in `trees` or `dirs` is that folder beside the repository. `cores.json` names each
+  process of no task: its command and folder.
+- A task of the order stands at its place whatever its `status` word is, but `done` (22 Dec 2026: the chat was still `new`, and its
+  review stood frozen 18 minutes as «no task»). The first `running` task and each one above it are never frozen.
+- A process frozen as «no task» goes to its task when the task is known: thawed when that task runs, frozen with it when it stands.
+- The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
+  flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
   it only while the 1-minute load is under 70% of the cores. A refusal names what it counted for each task above
   (««a» (1): busy: builder a1b2c3d4… since 17:04; «b» (2): not busy: nobody works, no PR in check, …») and tells the lead to
