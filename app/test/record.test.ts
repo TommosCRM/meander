@@ -231,3 +231,13 @@ test("a line aside holds no task open and decides no «Ждёт»", () => {
   const w = waitLine({ own, steps: [{ done: false, aside: true }, { done: false }], by: new Map([[5, { merged: false, check: null, review: null }]]), builder: null, status: "running" });
   expect(w.line).toContain("Ждёт: гейты по #5 ");
 });
+
+test("the brief is the first message of a person, not a service line before it (22 Dec: Claude Code 2.1.355)", () => {
+  const service = JSON.stringify({ type: "attachment", timestamp: "2026-12-22T16:56:15Z", attachment: { type: "queued_command" } });
+  const brief = JSON.stringify({ type: "user", timestamp: "2026-12-22T16:56:16Z", message: { role: "user", content: "[the harness]\n  task: solo\n  You are a builder." } });
+  expect(R.agentTasksOf(R.briefLineOf(service + "\n" + brief + "\n" + service))).toEqual(["solo"]);
+  expect(R.briefLineOf(brief + "\n" + service)).toBe(brief);
+  expect(R.briefLineOf(service)).toBe(service);
+  const seen = R.scanWorkers({ list: () => ["/s/subagents/agent-1.jsonl"], mtime: () => 1000, head: () => R.briefLineOf(service + "\n" + brief) }, 2000, ["solo"]);
+  expect(seen.has("solo")).toBe(true);
+});

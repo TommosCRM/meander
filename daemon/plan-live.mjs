@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSy
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
-import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
+import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf } from './the-pause.mjs'
 import { busyReasons, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
@@ -26,7 +26,7 @@ const projectsRoot = joinPath(homedir(), '.claude/projects')
 const projectDirs = C.agentsDir ? [C.agentsDir] : projectDirsOf(listDir(projectsRoot), (C.repoDir ?? '').replace(/\//g, '-')).map(d => joinPath(projectsRoot, d))
 const transcripts = () => [...projectDirs.flatMap(d => listDir(d).map(s => joinPath(d, s, 'subagents')).flatMap(sd => listDir(sd).filter(f => f.endsWith('.jsonl')).map(f => joinPath(sd, f)))),
   ...listDir(T.replace(/[^/]+\/tasks\/$/, '')).map(s => joinPath(T.replace(/[^/]+\/tasks\/$/, ''), s, 'tasks')).flatMap(td => listDir(td).filter(f => f.endsWith('.output')).map(f => joinPath(td, f)))]
-const headOf = p => { const fd = openSync(p, 'r'); try { const b = Buffer.alloc(16384); const n = readSync(fd, b, 0, b.length, 0); const s = b.toString('utf8', 0, n); const i = s.indexOf('\n'); return i < 0 ? s : s.slice(0, i) } finally { closeSync(fd) } }
+const headOf = p => { const fd = openSync(p, 'r'); try { const b = Buffer.alloc(65536); const n = readSync(fd, b, 0, b.length, 0); return briefLineOf(b.toString('utf8', 0, n)) } finally { closeSync(fd) } }
 const tailOf = p => { const fd = openSync(p, 'r'); try { const n = Math.min(8192, statSync(p).size), b = Buffer.alloc(n); readSync(fd, b, 0, n, statSync(p).size - n); return b.toString('utf8') } finally { closeSync(fd) } }
 // A task the plan closed (doneAt) is a candidate to be reopened by the record for 72 h; a closed task is not otherwise read.
 const cand = tasks.filter(t => approved.includes(t.id) && t.status === 'done' && Date.now() - Date.parse(t.doneAt ?? '') < 72 * 3600e3)
