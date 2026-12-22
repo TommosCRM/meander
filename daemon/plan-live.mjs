@@ -247,7 +247,7 @@ for (const t of live) {
   const moving = movingOf({ builder: builders.get(t.id) ?? null, ps }) || at.has('сборщик') || at.has('фронт') // Yura 16 Dec 10:31 «глядя на меандр - все стоит»: a builder seen by its output file or a tree, or the front's dir, moves too
   stillMarks(steps, moving, w.kind)
   if (w.kind === 'wait') waits.unshift({ text: w.line })
-  if (w.kind === 'builder' && !now.some(a => a.text.startsWith('Сборщик работает'))) now.unshift({ text: w.line, since: new Date(builders.get(t.id)).toISOString() })
+  if (w.kind === 'builder' && !now.some(a => a.text.startsWith('Сборщик работает'))) now.unshift({ text: w.line, since: new Date(builders.get(t.id) ?? workers.builder ?? Date.now()).toISOString() })
   // A task whose every step the record proves is done; the daemon is the one writer of that field.
   // Never while a builder, the front or a gate works it, while it is on Hold or not running, or while a question to Yura is open.
   if (mayClose({ steps, builder: builders.get(t.id) ?? null, ps, status: t.status, working: moving, paused: paused.includes(t.id), asks: t.asks ?? [] })) finished.push(t.id)

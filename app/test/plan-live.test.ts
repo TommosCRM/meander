@@ -149,3 +149,23 @@ test("a running task whose steps are proven is not closed while a question to Yu
   const { tasksNow } = aPlan([{ ...TASKS[0], asks: ["Какой цвет?"] }]);
   expect(tasksNow()[0].status).toBe("running");
 });
+
+test("a builder seen only by its output file has a line and does not stop the program (22 Dec: no start time, «Invalid time value»)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "plan-live-seen-"));
+  const outputs = join(dir, "out", "sess", "tasks") + "/";
+  mkdirSync(outputs, { recursive: true });
+  writeFileSync(join(outputs, "ab12.output"), "{}");
+  const cfgOf = join(dir, "seen.json");
+  const plan = join(dir, "plan"), state = join(dir, "state"), bin = join(dir, "bin"), agents = join(dir, "agents");
+  for (const d of [plan, state, bin, agents]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(plan, "tasks.json"), JSON.stringify([{ id: "a", status: "running", agents: ["ab12"], prs: [], steps: [{ label: "Сборщик: PR", by: "builder" }] }]));
+  writeFileSync(join(plan, "yuri.json"), JSON.stringify({ approved: ["a"] }));
+  writeFileSync(join(state, "cache.json"), JSON.stringify({ at: Date.now() + 600000, migrations: {}, anc: {} }));
+  writeFileSync(join(bin, "gh"), FAKE_GH);
+  chmodSync(join(bin, "gh"), 0o755);
+  writeFileSync(cfgOf, JSON.stringify({ planDir: plan, approvalsFile: "yuri.json", repo: "TommosCRM/tommos", repoDir: dir, taskOutputs: outputs, stateDir: state, agentsDir: agents }));
+  const r = Bun.spawnSync(["node", PLAN_LIVE], { env: { ...process.env, PATH: bin + ":" + process.env.PATH, MEANDER_CONFIG: cfgOf, FAKE_GH_LOG: join(dir, "gh.log") }, stdin: "ignore" });
+  expect(r.stderr.toString()).not.toContain("Invalid time value");
+  expect(r.exitCode).toBe(0);
+  expect(JSON.stringify(JSON.parse(r.stdout.toString()).tasks.a)).toContain("Сборщик работает");
+});
