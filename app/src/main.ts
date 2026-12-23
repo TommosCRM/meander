@@ -20,8 +20,8 @@ import { theApp } from "./server";
 import { theConfig, theWordsDir } from "./config";
 import type { MemHog } from "./db";
 import {
-  decideGovernor, factsOfProcess, freeTheOracleRuns, holdTheBox, nextTurnFree, oracleRuns, pauseGroupOf, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
-  scanHeavyProcessesForTask, scanTopMemoryHogs, walksWithATurn, type GovernorCandidate, type PressureState, type StoppedEntry,
+  aMover, decideGovernor, factsOfProcess, freeOfThePause, holdTheBox, nextTurnFree, oracleRuns, overTheLimit, pauseGroupOf, probeOracleMetrics, readHetznerMetrics,
+  reviewsByTask, sampleProcStat, scanHeavyProcessesForTask, scanTopMemoryHogs, theBox, walksWithATurn, wentBack, whomToPause, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
 import {
   evaluateHostAlerts, findRunawayProcesses, readOomKillCount, scanUserProcesses,
@@ -168,23 +168,33 @@ const cpuPctOfPids = (pids: number[]): number => {
 
 const hm = () => new Date().toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
 const cgOf = (task: string) => `${CGROUP_BASE}/${pauseGroupOf(task)}`;
+const moveTo = aMover((text) => {
+  sayGov(text);
+  app.emitEvent({ kind: "governor_move_failed", host: "hetzner", actor: "governor", summary: text });
+});
 const cgroupSignal = (pids: number[], mode: "freeze" | "unfreeze", task: string) => {
   if (DRY_GOVERNOR) return;
   const cg = cgOf(task);
   try { mkdirSync(cg, { recursive: true }); } catch {}
   if (mode === "freeze") {
-    for (const pid of pids) { try { writeFileSync(`${cg}/cgroup.procs`, String(pid)); } catch {} }
+    for (const pid of pids) moveTo(cg, pid);
     try { writeFileSync(`${cg}/cgroup.freeze`, "1"); } catch {}
   } else {
     try { writeFileSync(`${cg}/cgroup.freeze`, "0"); } catch {}
   }
 };
-/** Moves a process of an oracle-run into the group that no pause freezes. */
-const moveOutOfThePause = (pid: number): boolean => {
-  if (DRY_GOVERNOR) return false;
-  const cg = `${CGROUP_BASE}/tommos-oracle-run`;
-  try { mkdirSync(cg, { recursive: true }); writeFileSync(`${cg}/cgroup.procs`, String(pid)); return true; } catch { return false; }
+/** Moves processes out of the pauses they stand in, into a group that no pause freezes, and says it. */
+const freeThem = (pids: Iterable<number>, group: string, said: (n: number, title: string) => string): number[] =>
+  freeOfThePause({ pids, stopped, move: (pid) => !DRY_GOVERNOR && moveTo(`${CGROUP_BASE}/${group}`, pid) }).flatMap((f) => {
+    sayTheMove(f.task, said(f.pids.length, f.title), f.pids);
+    return f.pids;
+  });
+const sayTheMove = (task: string, msg: string, pids: number[]) => {
+  sayGov(msg);
+  app.emitEvent({ kind: "governor_move", task_id: task, host: "hetzner", actor: "governor", summary: msg, data: { pids } });
 };
+/** The processes of the oracle-runs the guard freed, while they are on their way to Oracle. */
+const freedRuns = new Set<number>();
 /** Every process a frozen task's cgroup holds, its light children too. */
 const frozenIn = (task: string): number[] => {
   try { return readFileSync(`${cgOf(task)}/cgroup.procs`, "utf8").split("\n").filter(Boolean).map(Number); } catch { return []; }
@@ -324,12 +334,9 @@ function governorLoop() {
   const frozenUnder = (pid: number) => stopped.find((s) => s.task !== "no-task" && s.pids.includes(pid))?.task ?? null;
 
   // What oracle-run sends away takes almost no core here: no pause holds it, and one that stands in a pause goes out of it.
-  const runs = oracleRuns();
-  for (const f of freeTheOracleRuns({ runs, stopped, move: moveOutOfThePause })) {
-    const msg = `oracle-run (процессов: ${f.pids.length}) вышел из паузы «${f.title}»: он отправляет работу на Oracle`;
-    sayGov(msg);
-    app.emitEvent({ kind: "governor_move", task_id: f.task, host: "hetzner", actor: "governor", summary: msg, data: { pids: f.pids } });
-  }
+  const box = theBox();
+  const runs = oracleRuns("/proc", box);
+  for (const pid of freeThem(runs, "tommos-oracle-run", (n, title) => `oracle-run (процессов: ${n}) вышел из паузы «${title}»: он отправляет работу на Oracle`)) freedRuns.add(pid);
   const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid), "/proc", runs);
   const walks = walksWithATurn();
   const heavyOf = (id: string) => scanned.filter((p) => p.task === id);
@@ -357,6 +364,11 @@ function governorLoop() {
   } catch {}
   const inTurn = new Set(turnIds);
 
+  // A review before a push of a task in the turn is never frozen; one that stands in a pause goes out of it.
+  const reviews = reviewsByTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid), "/proc", box);
+  freeThem([...reviews].filter(([, task]) => task && inTurn.has(task)).map(([pid]) => pid), "tommos-review", (n, title) => `проверка перед отправкой (процессов: ${n}) вышла из паузы «${title}»: очередь дошла до её задачи`);
+  const mayStand = (ps: typeof scanned) => whomToPause(ps, reviews, inTurn, overTheLimit(busy3, hetznerPressure));
+
   // A process frozen before its task was known goes to its task: thawed when that task runs, frozen with it when it stands.
   const members = Object.fromEntries(stopped.map((s) => [s.task, frozenIn(s.task).map((pid) => {
     const f = factsOfProcess(pid);
@@ -365,7 +377,7 @@ function governorLoop() {
   const moved = new Map<string, { frozen: boolean; pids: number[] }>();
   for (const m of movesOf({ stopped, members, order: ordered.map((t) => t.id) })) {
     if (!m.frozen) cgroupSignal([], "unfreeze", m.to); // its cgroup may keep an old freeze
-    if (!DRY_GOVERNOR) try { writeFileSync(`${cgOf(m.to)}/cgroup.procs`, String(m.pid)); } catch { continue; }
+    if (!DRY_GOVERNOR && !moveTo(cgOf(m.to), m.pid)) continue;
     for (const s of stopped) {
       if (s.task === m.from) s.pids = s.pids.filter((pid) => pid !== m.pid);
       if (s.task === m.to && !s.pids.includes(m.pid)) s.pids.push(m.pid);
@@ -374,8 +386,7 @@ function governorLoop() {
   }
   for (const [id, x] of moved) {
     const msg = `процессы (${x.pids.length}) нашли свою задачу «${ordered.find((t) => t.id === id)!.title}»: ${x.frozen ? "стоят вместе с ней" : "пауза снята"}`;
-    sayGov(msg);
-    app.emitEvent({ kind: "governor_move", task_id: id, host: "hetzner", actor: "governor", summary: msg, data: { pids: x.pids } });
+    sayTheMove(id, msg, x.pids);
   }
   // Drop dead stopped entries; what their cgroup still holds (light children of a killed process) goes on.
   stopped = stopped.filter((s) => {
@@ -384,12 +395,19 @@ function governorLoop() {
     return alive;
   });
   // Keep any new heavy child of an already frozen task inside its cgroup, but never one that holds a lock of the box or belongs to a walk with the turn
+  const taken: number[] = [];
   for (const s of stopped) {
-    const fresh = heavyOf(s.task).filter((p) => !s.pids.includes(p.pid) && !holdTheBox([p], walks)).map((p) => p.pid);
+    const fresh = mayStand(heavyOf(s.task)).filter((p) => !s.pids.includes(p.pid) && !holdTheBox([p], walks)).map((p) => p.pid);
     if (fresh.length) {
       cgroupSignal(fresh, "freeze", s.task);
       s.pids.push(...fresh);
+      taken.push(...fresh);
     }
+  }
+  const back = wentBack(freedRuns, taken, runs);
+  for (const s of stopped) {
+    const pids = back.filter((pid) => s.pids.includes(pid));
+    if (pids.length) sayTheMove(s.task, `oracle-run (процессов: ${pids.length}) снова в паузе «${s.title}»: Oracle его не взял, проверка идёт на этой машине`, pids);
   }
 
   const runningRows = [
@@ -398,7 +416,7 @@ function governorLoop() {
   ].filter((x) => x.ps.length > 0);
 
   const candidates: GovernorCandidate[] = runningRows.map((x) => {
-    const pids = x.ps.map((p) => p.pid);
+    const pids = mayStand(x.ps).map((p) => p.pid);
     const locked = holdTheBox(x.ps, walks);
     // Only shell out to `ps` when CPU is genuinely elevated (>= 65%) or already monitoring a frozen task
     const cpuPct = busy3 >= 65 ? cpuPctOfPids(pids) : 0;

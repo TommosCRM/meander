@@ -1,31 +1,19 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { freeTheOracleRuns, oracleRuns, scanHeavyProcessesForTask, type StoppedEntry } from "../src/governor";
+import { aMover, freeOfThePause, oracleRuns, scanHeavyProcessesForTask, wentBack, type StoppedEntry } from "../src/governor";
+import { procOf as aProcOf, type P } from "./fixtures/a-proc";
 
-// 23 Dec 2026, 17:51: the guard froze an «oracle-run» of the paused task casa-al1 while it asked for its slot, and the run never reached Oracle.
+// 23 Dec 2026, 17:51: the guard froze an «oracle-run» of the paused task casa-al1 at its question for a slot; it kept its lock for 16 minutes.
 // The processes here are invented: folders in the shape of /proc. No cgroup is touched.
 const HOME = mkdtempSync(join(tmpdir(), "oracle-run-"));
 afterAll(() => rmSync(HOME, { recursive: true, force: true }));
 const APP = "/sys/app.slice";
 const RUN = "/home/u/agents/scripts/oracle-run";
 
-type P = { pid: number; parent: number; argv: string[]; group?: string };
-let n = 0;
-function procOf(ps: P[]): string {
-  const root = join(HOME, `proc-${n++}`);
-  for (const p of ps) {
-    const d = join(root, String(p.pid));
-    mkdirSync(d, { recursive: true });
-    writeFileSync(join(d, "cmdline"), p.argv.join("\0") + "\0");
-    writeFileSync(join(d, "status"), `Name:\tx\nPPid:\t${p.parent}\nUid:\t1000\t1000\t1000\t1000\n`);
-    writeFileSync(join(d, "cgroup"), `0::${p.group ?? "/tmux.scope"}\n`);
-    symlinkSync("/w/wt-a", join(d, "cwd"));
-  }
-  return root;
-}
+const procOf = (ps: P[]) => aProcOf(HOME, ps);
 const heavy = (ps: P[]) => scanHeavyProcessesForTask(() => "casa", procOf(ps)).map((p) => p.pid).sort((a, b) => a - b);
 
 // One «claude» runs every builder. 20: the shell of the tool call; 21: the wrapper; 22: a subshell of it; 25: the reader of its output.
@@ -99,7 +87,7 @@ describe("a wrapper that already stands in a pause goes out of it", () => {
   const paused = (ps: P[], task = "casa") => ps.map((p) => (p.pid === 10 ? p : { ...p, group: `${APP}/tommos-pause-${task}` }));
   const free = (ps: P[], stopped: StoppedEntry[], can = true) => {
     const proc = procOf(ps), out: number[] = [];
-    const freed = freeTheOracleRuns({ runs: oracleRuns(proc), stopped, proc, move: (pid) => { if (can) out.push(pid); return can; } });
+    const freed = freeOfThePause({ pids: oracleRuns(proc), stopped, proc, move: (pid) => { if (can) out.push(pid); return can; } });
     return { out: out.sort((a, b) => a - b), freed };
   };
   const entry = (pids: number[]): StoppedEntry[] => [{ task: "casa", title: "Casa", since: "17:51", pids, why: "order" }];
@@ -125,5 +113,27 @@ describe("a wrapper that already stands in a pause goes out of it", () => {
     const stopped = entry([20, 21, 22]);
     expect(free(paused([...started(), subshell]), stopped, false)).toEqual({ out: [], freed: [] });
     expect(stopped[0]!.pids).toEqual([20, 21, 22]);
+  });
+});
+
+describe("what the guard moves, it says", () => {
+  test("a move that failed is said once with its reason, and again after one that worked; a process that ended is no failure", () => {
+    const said: string[] = [], move = aMover((s) => said.push(s));
+    const good = join(HOME, "tommos-oracle-run"), bad = join(HOME, "a-file", "tommos-pause-casa");
+    writeFileSync(join(HOME, "a-file"), "");
+    expect(move(good, 21)).toBe(true);
+    expect(readFileSync(join(good, "cgroup.procs"), "utf8")).toBe("21");
+    expect([move(bad, 21), move(bad, 21)]).toEqual([false, false]);
+    expect(said).toEqual(["процесс 21 не перенесён в «tommos-pause-casa»: ENOTDIR"]);
+    move(good, 21); move(bad, 21);
+    expect(said.length).toBe(2);
+    const gone = aMover((s) => said.push(s), () => { throw Object.assign(new Error("x"), { code: "ESRCH" }); });
+    expect([gone(good, 22), said.length]).toEqual([false, 2]);
+  });
+  // 23 Dec 2026, 18:07: the guard freed the wrapper, it fell back to this box, the next look froze it again, and no line said so.
+  test("a wrapper that was freed, fell back and went into the pause again is named; one still on its way is kept in mind", () => {
+    const freed = new Set([20, 21, 60, 70]);
+    expect(wentBack(freed, [20, 21, 23], new Set([60]))).toEqual([20, 21]);
+    expect([...freed]).toEqual([60]);
   });
 });

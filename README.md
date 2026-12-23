@@ -215,7 +215,13 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - An `oracle-run` that sends its work to Oracle takes almost no core here: the wrapper, what it started (ssh, rsync), the shell that
   only waits for it and the reader of its output (`| tail`) are never frozen and are not counted for their task. One that stands in a
   pause goes to the group `tommos-oracle-run` at the guard's next look. A wrapper that fell back to this box is heavy, and the
-  pause holds it (23 Dec 2026: a paused task's run stood frozen before it asked for its slot, and kept one of the three slots).
+  pause holds it; the log says when one that was freed goes back (23 Dec 2026: a paused task's wrapper stood frozen for 16 minutes and
+  kept one of the three slots; Oracle had refused it before the freeze, so freed, it fell back at once).
+- A review before a push (`scripts/review-before-push`, all it runs, the shell that only waits for it) of a task in the turn is never
+  frozen; one that stands in a pause goes to the group `tommos-review`. Its task is the one of its worktree, or of the worktree that stands
+  on the commit it reads: a worktree no task names has none. A review with no task is held only while the CPU is over its limit
+  (busy3 80%, or the pressure); other processes of no task are held from 75% (23 Dec 2026, 17:50 and 18:00: two reviews stood frozen).
+- A move of a process that failed stands in the log of `cores.json` with its reason, once.
 - The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
   flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
