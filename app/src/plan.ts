@@ -21,6 +21,8 @@ export type FileQuestion = {
   state: "open" | "answered" | "withdrawn"; answer?: string; words?: string; answeredAt?: string; takenAt?: string; sig?: string;
   /** It stands in the window at the desk too: its whole text is in `question`. */
   desk?: boolean;
+  /** The project whose plan asked (the config's `repo`), written and signed by the app with the answer. */
+  project?: string;
 };
 export type AskedQuestion = Pick<FileQuestion, "id" | "at" | "header" | "question" | "situation" | "before" | "was" | "now" | "options" | "desk"> & { title: string };
 export type AnsweredQuestion = { id: string; question: string; answer: string; words?: string; answeredAt: string };

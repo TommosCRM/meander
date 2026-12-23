@@ -107,6 +107,7 @@ app = theApp({
   pages: { dir: DIST, publicFiles },
   send,
   vapidPublic: vapid.publicKey,
+  repo: C.repo,
   wordsDir: theWordsDir(C, process.env),
 });
 

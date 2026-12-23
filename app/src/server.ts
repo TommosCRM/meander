@@ -41,6 +41,8 @@ export type Config = {
   now?: () => number;
   send?: ((p: APush) => Promise<void>) | null;
   vapidPublic?: string;
+  /** The project of this plan, `owner/name` (the config's `repo`): each signed answer names it. */
+  repo?: string;
   /** The store of the owner's own words (`<day>.jsonl`): each signed answer leaves one line there. No path, no line. */
   wordsDir?: string;
   /** Optional override for tests. */
@@ -355,7 +357,8 @@ export function theApp(cfg: Config) {
         if (!own && !q.options.some((o) => o.label === b.label)) return { error: "Нет такого ответа.", status: 400 };
         delete q.takenAt;
         delete q.words;
-        Object.assign(q, { state: "answered", answer: own ? OWN_ANSWER : b.label, ...(own ? { words: b.words } : {}), answeredAt: new Date(now()).toISOString() });
+        delete q.project;
+        Object.assign(q, { state: "answered", answer: own ? OWN_ANSWER : b.label, ...(own ? { words: b.words } : {}), answeredAt: new Date(now()).toISOString(), ...(cfg.repo ? { project: cfg.repo } : {}) });
         q.sig = signed(q, answerKey.own);
         return { q };
       });
