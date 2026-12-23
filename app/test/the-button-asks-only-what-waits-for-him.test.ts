@@ -7,7 +7,7 @@ import * as Asks from "../../daemon/asks.mjs";
 
 // Yura, 23 Dec 2026, 17:32: he pressed «Задать вопрос» at a task whose only ask began «Тойто: …», and the lead got an order to open a
 // question that did not exist. The button stands only when an open question of the task waits for him, or an ask is his.
-const { isHisAsk, whomAnAskWaitsFor } = Asks as any;
+const { hisWaitOf, isHisAsk, whomAnAskWaitsFor } = Asks as any;
 
 describe("whose an ask is", () => {
   it("one that begins with another's name is not his; every other one is", () => {
@@ -15,9 +15,16 @@ describe("whose an ask is", () => {
     for (const a of ["Какой порог?", "Ящик прогревается с 11 дек", "Лидер продаж: кто он?", "Сборка: какая?", "Фронтон или крыша?", "Ответить Тойто: да или нет?", { text: "Подключить Stripe" }]) expect([a, isHisAsk(a)]).toEqual([a, true]);
   });
   it("the pane at the desk holds the same names, letter for letter", () => {
-    const names = (file: string) => /^const ANOTHER = .+$/m.exec(readFileSync(join(import.meta.dir, "../..", file), "utf8"))?.[0];
-    expect(names("daemon/asks.mjs")).toBeTruthy();
-    expect(names("pane/hooks/register.tsx")).toBe(names("daemon/asks.mjs"));
+    for (const name of ["ANOTHER", "HIS_WAIT"]) {
+      const names = (file: string) => new RegExp("^const " + name + " = .+$", "m").exec(readFileSync(join(import.meta.dir, "../..", file), "utf8"))?.[0];
+      expect(names("daemon/asks.mjs")).toBeTruthy();
+      expect(names("pane/hooks/register.tsx")).toBe(names("daemon/asks.mjs"));
+    }
+  });
+  // Yura, 9 Dec 2026, 19:55: a task that waits for him in a «Ждёт: Юра …» line carries the button too.
+  it("a line «Ждёт: Юра …» is his wait: the words after his name; a line of another, or of no wait, is not", () => {
+    for (const [line, words] of [["Ждёт: Юра, какой порог брать", "какой порог брать"], ["Ждёт: Юрий (ответить клиенту)", "ответить клиенту"], [" Ждёт: Юра — его слово", "его слово"], ["Ждёт: Юру: да или нет", "да или нет"], ["Ждёт: Yura, his word", "his word"], ["Ждёт: Юра", "Ждёт: Юра"]]) expect([line, hisWaitOf(line)]).toEqual([line, words]);
+    for (const line of ["Ждёт: Тойто сдаёт CI", "Ждёт: Юристы клиента", "Фронт: Юра посмотрит", "Ждёт: ответ Юры", "Юра"]) expect([line, hisWaitOf(line)]).toEqual([line, ""]);
   });
   it("another's ask is said in words", () => {
     expect(whomAnAskWaitsFor("Тойто: две правки цены")).toBe("Ждёт: Тойто — две правки цены");
@@ -32,6 +39,7 @@ const TASKS = [
   { id: "his", title: "His", status: "blocked", asks: ["Тойто: замер", "Какой порог?"] },
   { id: "open", title: "Open", status: "running", asks: [] },
   { id: "none", title: "None", status: "running", asks: [] },
+  { id: "word", title: "Word", status: "blocked", asks: ["Тойто: замер"], left: ["Сборка", "Ждёт: Юра, какой порог брать"] },
 ];
 const QUESTION = { id: "q-0000000a", at: "2026-12-23T17:00:00.000Z", task: "open", header: "h", question: "Берём А?", situation: ["Факт один.", "Факт два."], options: [{ label: "Да (рекомендую)", description: "Меняет А." }, { label: "Нет", description: "Меняет Б." }], state: "open" };
 
@@ -58,6 +66,10 @@ describe("the phone's server", () => {
     expect(await ask("his")).toBe(200);
     expect(said()[0]).toContain("первый из: Какой порог?.");
     expect(said()[0]).not.toContain("замер");
+  });
+  it("a line «Ждёт: Юра …» can be asked: the order names the words after his name", async () => {
+    expect(await ask("word")).toBe(200);
+    expect(said()[0]).toEndWith("первый из: какой порог брать.");
   });
   it("an open question of the task can be asked, by its id; a withdrawn one, or one of another task, cannot", async () => {
     questions(QUESTION);
@@ -100,6 +112,15 @@ describe("the phone", () => {
     expect(r).toContain(BUTTON);
     expect(r).toContain('<p class="red">? Какой порог?</p>');
     expect(r).not.toContain('<p class="red">? Тойто');
+  });
+  it("a line «Ждёт: Юра …» is red and brings the button, in the order and on Hold", async () => {
+    look();
+    expect(await opened("word")).toContain(BUTTON);
+    expect(row("word")).toContain('<span class="red">Word</span>');
+    expect(row("word")).toContain('<p class="red">? Ждёт: Юра, какой порог брать</p>');
+    look([], ["word"]);
+    expect(row("word")).toContain(BUTTON);
+    expect(row("word").split("Ждёт: Юра, какой порог брать")).toHaveLength(2);
   });
   it("an open question of the task brings the button, in the order and on Hold; with none there is no button", async () => {
     look();

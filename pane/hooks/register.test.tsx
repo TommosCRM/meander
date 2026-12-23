@@ -12,6 +12,7 @@ const TASKS = JSON.stringify([
   { id: 'e', title: 'Пятая', status: 'blocked', note: '', source: '', asks: ['Тойто: две правки цены'] },
   { id: 'f', title: 'Шестая', status: 'blocked', note: '', source: '', asks: ['Фронт чинит кнопку', { text: 'Подключить Stripe' }, { text: 'Старый вопрос', doneAt: '1970-01-01T00:00:00.000Z' }] },
   { id: 'g', title: 'Седьмая', status: 'running', note: '', source: '' },
+  { id: 'h', title: 'Восьмая', status: 'blocked', note: '', source: '', left: ['Ждёт: Юра, какой порог брать'] },
   { id: 'c', title: 'Третья', status: 'done', note: '', source: '', check: 'Откройте страницу.' },
 ])
 const QUESTIONS = JSON.stringify([{ id: 'q-0000000a', task: 'g', question: 'Берём А?', state: 'open' }, { id: 'q-0000000b', task: 'b', question: 'Снятый?', state: 'withdrawn' }, { id: 'q-0000000c', task: 'e', question: 'Отвеченный?', state: 'answered' }])
@@ -36,7 +37,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /Ждёт вашего утверждения \(6\)/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Ждёт вашего утверждения \(7\)/ })).toBeTruthy()
     // Pause and start stand only under an approved task.
     await ui.press({ key: 'open-a' })
     expect(await ui.find({ type: 'Button', key: 'pause-a' })).toBeFalsy()
@@ -68,6 +69,10 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'open-f' })
     await ui.press({ key: 'decide-f' })
     expect(prompts.at(-1)).toMatch(/первый из: Подключить Stripe\.$/)
+    // A line «Ждёт: Юра …» brings it too (his words of 9 Dec 19:55); the order names the words after his name.
+    await ui.press({ key: 'open-h' })
+    await ui.press({ key: 'decide-h' })
+    expect(prompts.at(-1)).toMatch(/первый из: какой порог брать\.$/)
     // An open question of the task in questions.json brings the button too.
     await ui.press({ key: 'open-g' })
     await ui.press({ key: 'decide-g' })
