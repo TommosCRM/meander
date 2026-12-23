@@ -71,11 +71,15 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(prompts.at(-1)).toMatch(/первый из: Подключить Stripe\.$/)
     // A line «Ждёт: Юра …» brings it too (his words of 9 Dec 19:55); the order names the words after his name.
     await ui.press({ key: 'open-h' })
+    expect((await ui.find({ type: 'Button', key: 'decide-h' }))?.text).toBe('Задать вопрос')
     await ui.press({ key: 'decide-h' })
     expect(prompts.at(-1)).toMatch(/первый из: какой порог брать\.$/)
     // An open question of the task in questions.json brings the button too.
     await ui.press({ key: 'open-g' })
+    // The same words as on the phone: a question that stands is answered, one that does not yet is asked (23 Dec 2026).
+    expect((await ui.find({ type: 'Button', key: 'decide-g' }))?.text).toBe('Ответить на вопрос')
     await ui.press({ key: 'decide-g' })
+    expect(prompts.at(-1)).toContain('нажал «Ответить на вопрос»')
     expect(prompts.at(-1)).toContain('«Берём А?» (q-0000000a, уже стоит в Meander)')
     await ui.press({ key: 'open-d' })
     // The third waits for its turn and can be started; a task in the turn can be put on Hold.

@@ -70,7 +70,7 @@ describe("the session gate", () => {
   it("«Задать вопрос» appends one line with the pane's words", async () => {
     expect((await post("/api/say", { kind: "ask", id: "q" }, aSession())).status).toBe(200);
     const lines = readFileSync(join(plan, "presses.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines).toEqual([{ at: "2026-12-02T15:00:00.000Z", text: expect.stringContaining("Окно плана: Alex нажал «Задать вопрос» у задачи «Q» (q). Открой AskUserQuestion: один вопрос, первый из: Which?.") }]);
+    expect(lines).toEqual([{ at: "2026-12-02T15:00:00.000Z", text: expect.stringContaining("Окно плана: Alex нажал «Задать вопрос» у задачи «Q» (q). Он ждёт вопрос на телефоне. Поставь его командой ") }]);
     expect((await post("/api/say", { kind: "ask", id: "a" }, aSession())).status).toBe(400);
   });
 });

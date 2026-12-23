@@ -229,6 +229,8 @@ export const register: Register = on => {
       // «Ждёт: Юра …» line (his words of 9 Dec 19:55).
       const hisWaits = t.left.map(s => s.trim()).filter(s => hisWaitOf(s) !== '')
       const toAsk = [...p.questions.filter(q => q.task === t.id).map(q => '«' + q.question + '» (' + q.id + ', уже стоит в Meander)'), ...t.asks.filter(isHisAsk), ...hisWaits.map(hisWaitOf)]
+      // The same words as on the phone: a question that stands is answered, one that does not yet is asked (23 Dec 2026, 17:57).
+      const toDecide = p.questions.some(q => q.task === t.id) ? 'Ответить на вопрос' : 'Задать вопрос'
       // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
       const waitsFor = t.status !== 'done' && (held.has(t.id) || (t.status === 'blocked' && toAsk.length === 0)) ? whomItWaitsFor(t) : ''
       return (
@@ -276,7 +278,7 @@ export const register: Register = on => {
                     <Button key={'ask-' + t.id} label="Всё равно непонятно" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Всё равно непонятно» у задачи «' + t.title + '» (' + t.id + '). Поясни её проще, в чате и в поле explain.' })} />
                   )}
                   {toAsk.length > 0 && (
-                    <Button key={'decide-' + t.id} label="Задать вопрос" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Задать вопрос» у задачи «' + t.title + '» (' + t.id + '). Открой AskUserQuestion: один вопрос, первый из: ' + toAsk.join('; ') + '.' })} />
+                    <Button key={'decide-' + t.id} label={toDecide} onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «' + toDecide + '» у задачи «' + t.title + '» (' + t.id + '). Открой AskUserQuestion: один вопрос, первый из: ' + toAsk.join('; ') + '.' })} />
                   )}
                   {mine && turn.has(t.id) && <Button key={'pause-' + t.id} label="Hold" onPress={() => pause(t.id)} />}
                   {mine && !turn.has(t.id) && <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />}
