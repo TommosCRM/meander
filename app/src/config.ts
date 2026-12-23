@@ -15,9 +15,14 @@ export type Config = {
   repoDir?: string;
   stateDir?: string;
   mailDir?: string;
+  /** The store of the owner's own words: his answers from the phone are kept there too. No path, no line. */
+  wordsDir?: string;
   oracleSshKey?: string;
   oracleRemote?: string;
 };
+
+/** The store of his words. A copy of the app on another plan (PLAN_DIR, a look or a trial) has none: its answers are not his. */
+export const theWordsDir = (c: Pick<Config, "wordsDir">, env: Record<string, string | undefined>) => (env.PLAN_DIR ? undefined : c.wordsDir);
 
 export function theConfig(): Config {
   const file = process.env.MEANDER_CONFIG ?? join(homedir(), ".config/meander/config.json");

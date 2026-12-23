@@ -17,7 +17,7 @@ import { join } from "node:path";
 import os from "node:os";
 import * as webpush from "web-push";
 import { theApp } from "./server";
-import { theConfig } from "./config";
+import { theConfig, theWordsDir } from "./config";
 import type { MemHog } from "./db";
 import {
   decideGovernor, factsOfProcess, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
@@ -107,6 +107,7 @@ app = theApp({
   pages: { dir: DIST, publicFiles },
   send,
   vapidPublic: vapid.publicKey,
+  wordsDir: theWordsDir(C, process.env),
 });
 
 // ---- Initial state import ----

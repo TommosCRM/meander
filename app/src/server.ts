@@ -41,6 +41,8 @@ export type Config = {
   now?: () => number;
   send?: ((p: APush) => Promise<void>) | null;
   vapidPublic?: string;
+  /** The store of the owner's own words (`<day>.jsonl`): each signed answer leaves one line there. No path, no line. */
+  wordsDir?: string;
   /** Optional override for tests. */
   agentToken?: string;
 };
@@ -68,6 +70,7 @@ const ANSWERED_MS = 24 * 3600_000;
 /** An answer no lead has taken is said again after this time: the pane drops a line written while no session listened. */
 export const SAY_AGAIN_MS = 10 * 60_000;
 const MEANDER_ASK = join(import.meta.dir, "../../bin/meander-ask");
+const KEEP_HIS_ANSWER = join(import.meta.dir, "../../daemon/keep-his-answer.py");
 
 const COOKIE = "plan_session";
 const CHALLENGE = "plan_challenge";
@@ -366,7 +369,20 @@ export function theApp(cfg: Config) {
     emitEvent({ kind: "answer", task_id: done.q.task, actor: cfg.who.owner, summary: `${cfg.who.owner} ответил: «${theLineOf(done.q)}»` });
     readTheQuestions();
     tell();
+    await keepHisWords(done.q);
     return json({ ok: true });
+  }
+
+  /** His answer stands with his other words, in the shape of a pick at the desk; `phone` is the signed record, so `isHis` proves the line alone. */
+  async function keepHisWords(q: FileQuestion) {
+    if (!cfg.wordsDir) return;
+    const questions = [{ question: q.question, header: q.header, options: q.options, multiSelect: false }];
+    const line = { at: q.answeredAt!.slice(0, 19) + "Z", kind: "phone", machine: false, questions, answer: { questions, answers: { [q.question]: q.words ?? q.answer }, annotations: {} }, phone: q };
+    try {
+      const p = Bun.spawn(["python3", KEEP_HIS_ANSWER, cfg.wordsDir], { stdin: Buffer.from(JSON.stringify(line)), stdout: "ignore", stderr: "pipe", timeout: 5_000 });
+      const [why, code] = await Promise.all([new Response(p.stderr).text(), p.exited]);
+      if (code !== 0) throw new Error(why.trim().split("\n").at(-1) || "exit " + code);
+    } catch (e) { console.error("[words] not kept: " + q.id + ": " + String(e).slice(0, 200)); }
   }
 
   async function body<T>(req: Request): Promise<T | null> {
