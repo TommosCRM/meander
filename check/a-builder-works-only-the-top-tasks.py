@@ -13,8 +13,9 @@ the load and asks it:
     date or a mail not come, a peer named by «full» whose mail from the lead has no answer). A hand mark alone passes nothing
     on (17 Dec 18:11). The rule reads the record plan-live writes (stateDir/busy.json); a record older than 45 s is renewed
     once by plan-live, and a count it still cannot read refuses with its reason;
-  - a builder is allowed for the first task that does not pass the turn on, and for a task above it while the 1-minute load
-    is under 70% of the cores; a task below it gets none. No fixed limit of two.
+  - a builder is allowed for the first task that does not pass the turn on, and for a task above it while Meander's governor
+    reads no pressure (busy3 under 80%, PSI, the RAM floor); the 1-minute load, under 70% of the cores, is read only when the
+    governor does not answer; a task below it gets none. No fixed limit of two.
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
 On its own error the hook refuses and says why (fail-closed): a builder that skips the order is what Yura forbade.
 """

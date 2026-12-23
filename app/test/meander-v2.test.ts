@@ -101,14 +101,12 @@ describe("Anti-thrash Governor & Slot Admission", () => {
     expect(parsePsiAvg60("some avg10=12.34 avg60=8.91 avg300=4.56 total=12345\n")).toBe(8.91);
   });
 
-  test("nextTurnFree hysteresis stops oscillation around load 4.0 on 8 cores", () => {
-    // Entering free requires < 4.0 (0.50 * 8)
-    expect(nextTurnFree(4.1, 8, false)).toBe(false);
-    expect(nextTurnFree(3.9, 8, false)).toBe(true);
-    // Staying free allows up to 5.44 (0.68 * 8) — no flip-flop at 4.05!
-    expect(nextTurnFree(4.05, 8, true)).toBe(true);
-    expect(nextTurnFree(5.2, 8, true)).toBe(true);
-    expect(nextTurnFree(5.6, 8, true)).toBe(false);
+  test("the turn widens under 55% busy3 and narrows only at 75%: no flip-flop between them, and no load in it", () => {
+    expect(nextTurnFree(56, false)).toBe(false);
+    expect(nextTurnFree(54, false)).toBe(true);
+    expect(nextTurnFree(56, true)).toBe(true);
+    expect(nextTurnFree(74, true)).toBe(true);
+    expect(nextTurnFree(75, true)).toBe(false);
   });
 
   test("classifyPressure uses hysteresis for CPU and RAM", () => {
@@ -117,6 +115,27 @@ describe("Anti-thrash Governor & Slot Admission", () => {
     // Drops to 65% — stays in cpu pressure until < 55%
     expect(classifyPressure({ ...highCpu, cpu_avg3_pct: 65, load1: 4.5 }, "cpu")).toBe("cpu");
     expect(classifyPressure({ ...highCpu, cpu_avg3_pct: 48, load1: 3.2 }, "cpu")).toBe("ok");
+  });
+
+  // 23 Dec 2026, 00:16 and 00:23 London: the hook refused front's reader at busy3 49% with 40 GiB free, for the load alone.
+  test("the load decides nothing: only busy3 and PSI make CPU pressure (Yura, 19 Dec)", () => {
+    const at = (over: Partial<HostMetricRow>, prev: "ok" | "cpu" = "ok") => classifyPressure(baseHost({ ram_avail_mb: 40_000, psi_cpu_some: 8, ...over }), prev);
+    expect(at({ load1: 7.6, cpu_avg3_pct: 49 })).toBe("ok");
+    expect(at({ load1: 2, cpu_avg3_pct: 82 })).toBe("cpu");
+    expect(at({ load1: 2, cpu_avg3_pct: 49, psi_cpu_some: 31 })).toBe("cpu");
+    expect(at({ load1: 6, cpu_avg3_pct: 50 }, "cpu")).toBe("ok");
+    // The way out stays under 55% and under PSI 15.
+    expect(at({ load1: 2, cpu_avg3_pct: 60 }, "cpu")).toBe("cpu");
+    expect(at({ load1: 2, cpu_avg3_pct: 50, psi_cpu_some: 16 }, "cpu")).toBe("cpu");
+  });
+
+  test("a frozen task is thawed at busy3 49%, whatever the load", () => {
+    expect(decideGovernor({
+      now: 1_000_000, busy1: 45, busy3: 49, load1: 7.6, cores: 8, ramAvailMb: 40_000, psiMemSome: 0, pressure: "ok",
+      running: [{ task_id: "low", title: "Low", orderIndex: 3, inTurn: false, locked: false, cpuPct: 0, pids: [3] }],
+      stopped: [{ task: "low", title: "Low", since: "00:10", pids: [3], why: "cpu" }],
+      lastGlobalActionAt: 0, lastTaskActionAt: {},
+    }).action).toBe("unfreeze");
   });
 
   test("NEVER freezes out-of-turn task at 31% CPU (fixes 2026-12-18 23:02 thrashing bug)", () => {

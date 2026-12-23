@@ -13,8 +13,8 @@
 //   not come, a peer named by «full» whose mail from the lead has no answer). A hand mark alone passes nothing on.
 //   One live builder alone passes nothing on either (17 Dec 23:05): two builders or more do (the task is being split).
 // - The turn: the order up to and including the first task that does not pass the turn on.
-// - A builder starts only for a task in the turn; for any task but that first one, only while the 1-minute load is under 70%
-//   of the cores.
+// - A builder starts only for a task in the turn; for any task but that first one, only while the governor reads no pressure (busy3 under
+//   80%, PSI, the RAM floor). The 1-minute load is read only when the governor gives no numbers: under 70% of the cores.
 import { busySaid, busyFileOf, readBusyRecord } from './busy.mjs'
 export const FULL_FOR_MS = 30 * 60 * 1000
 export const FULL_WHY_MIN = 20
@@ -52,8 +52,7 @@ export function countOf(t, now, busy, free = false) {
     const builders = reasons.filter((r) => r.kind === 'builder')
     const hands = builders.reduce((n, r) => n + (r.n ?? 1), 0)
     // Yura, 18 Dec 07:42: «почему у тебя 12 задач и процессор не нагружен?». One builder holding the turn shut left the cores idle
-    // while task one was a one-hand job. One builder opens the turn below it while the cores are free (the 1-minute load under
-    // FREE_SHARE of them); under load it opens nothing, as on 17 Dec 23:05.
+    // while task one was a one-hand job. One builder opens the turn below it while the cores are free (nextTurnFree); under load it opens nothing, as on 17 Dec 23:05.
     if (builders.length === reasons.length && hands < 2 && !free) return { passes: false, said: busySaid(reasons) + ' (one builder opens no turn below it while the cores are busy)' }
     return { passes: true, said: busySaid(reasons) }
   }
@@ -61,6 +60,14 @@ export function countOf(t, now, busy, free = false) {
 }
 export const passesTheTurnOn = (t, now, busy = {}, free = false) => countOf(t, now, busy, free).passes
 
+export const GOV_CPU_LOW_PCT = 55
+export const GOV_CPU_FREEZE_PCT = 75
+export const GOV_CPU_HIGH_PCT = 80
+export const GOV_RAM_AVAIL_MIN_MB = 10240
+/** Are the cores free for a wider turn: from under 55% busy3, until 75%, where the guard starts to freeze by the order. */
+export const nextTurnFree = (busy3, prevFree) => busy3 < (prevFree ? GOV_CPU_FREEZE_PCT : GOV_CPU_LOW_PCT)
+
+// The fallback for a caller that knows no busy3: the 1-minute load.
 export const FREE_SHARE = 0.5
 export const FREE_EXIT_SHARE = 0.68
 // Hysteresis (Case 11, 2026-12-19): eliminates the 23:00-23:02 thrashing where load crossing 4.0 flipped turn width 2 <-> 6 every minute.
@@ -92,10 +99,6 @@ const YURA = 'Yura, 16 Dec 18:24: «ты должен форсировать р�
  * busy: {id: reasons} from the record (plan-live's busy.json), or null when it could not be read (unreadWhy says why).
  * unread: {id: why} for a task whose PRs could not be read (its count is not known unless a builder or a job is seen).
  */
-export const GOV_CPU_LOW_PCT = 55
-export const GOV_CPU_HIGH_PCT = 80
-export const GOV_RAM_AVAIL_MIN_MB = 10240
-
 export function mayABuilderStart({ task, approved = [], paused = [], tasks = [], now = Date.now(), load, cores, busy = {}, unread = {}, unreadWhy = '', busy3, ramAvailMb, pressure }) {
   const t = tasks.find((x) => x.id === task)
   if (!approved.includes(task) || !t) return { ok: false, why: `Task «${task}» is not in Yura's order (yuri.json «approved» and tasks.json). An urgent task goes into the order first (at its place); then a builder.` }

@@ -175,7 +175,9 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
   flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
-  it only while the 1-minute load is under 70% of the cores. A refusal names what it counted for each task above
+  it only while the governor reads no pressure: busy3 (in at 80%, out under 55%), PSI of the CPU (in at 30, out under 15), 10 GiB
+  of free RAM. The 1-minute load decides nothing (Yura, 19 Dec 2026): it is a number in a text, and the hook's fallback (under 70%
+  of the cores) when the governor does not answer. A refusal names what it counted for each task above
   (««a» (1): busy: builder a1b2c3d4… since 17:04; «b» (2): not busy: nobody works, no PR in check, …») and tells the lead to
   split the task that stops the turn into parallel parts.
 - The plan check counts the turn the same way (`theTurn` over plan-live's `busy`) and says «OUT OF TURN» only for a task
