@@ -86,7 +86,7 @@ async function send(p: APush) {
   const gone: string[] = [];
   await Promise.all(s.subscriptions.map(async (sub) => {
     try {
-      await webpush.sendNotification(sub, JSON.stringify({ title: p.title, body: p.body }), { TTL: 3600, urgency: "high" });
+      await webpush.sendNotification(sub, JSON.stringify({ title: p.title, body: p.body, url: p.url, tag: p.tag }), { TTL: 3600, urgency: "high" });
     } catch (e) {
       const code = (e as { statusCode?: number }).statusCode;
       if (code === 404 || code === 410) gone.push(sub.endpoint);
@@ -112,6 +112,7 @@ app = theApp({
 // ---- Initial state import ----
 app.readThePlan();
 app.readTheCores();
+app.readTheQuestions();
 app.emitEvent({ kind: "daemon_start", host: "hetzner", actor: "meander-v2", summary: `Meander v2 started (${app.view.tasks.length} tasks)` });
 
 // ---- Governor & Host Telemetry State ----
@@ -233,6 +234,7 @@ let lastLeaseFingerprint = "";
 function fastLoop() {
   const now = Date.now();
   const planChanged = app.readThePlan();
+  const questionsChanged = app.readTheQuestions();
 
   const curCpu = sampleProcStat();
   const busy = 1 - (curCpu.idle - prevCpu.idle) / Math.max(1, curCpu.all - prevCpu.all);
@@ -290,7 +292,7 @@ function fastLoop() {
     lastLeaseFingerprint = leaseFp;
     mergeActiveLeasesIntoBusyJson(now);
   }
-  if (planChanged || expiredLeases.length || expiredSlots.length) {
+  if (planChanged || questionsChanged || expiredLeases.length || expiredSlots.length) {
     app.tell();
     void app.aLook();
   }

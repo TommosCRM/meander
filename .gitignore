@@ -9,5 +9,6 @@ tasks.json
 approvals.json
 cores.json
 presses.jsonl
+questions.json
 meander.config.json
 *.log

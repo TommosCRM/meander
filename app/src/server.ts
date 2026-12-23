@@ -12,12 +12,12 @@
  *   so existing Claude hooks keep working unchanged while SQLite (`meander.sqlite`) is the canonical store.
  */
 import { appendFileSync, chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import {
-  type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
-  theStillUnclearMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words,
+  type AnsweredQuestion, type AskedQuestion, type FileQuestion, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
+  theStillUnclearMessage, theAnswerMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words,
 } from "./plan";
 import {
   MeanderDB, PlanChangedError, LEASE_KINDS, SLOT_KINDS, type EventRow, type FactRow, type HostMetricRow,
@@ -26,6 +26,7 @@ import {
 import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
+import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed } from "../../daemon/questions.mjs";
 
 export type Config = {
   planDir: string;
@@ -56,7 +57,17 @@ export type ViewV2 = {
   slots: SlotRow[];
   events: EventRow[];
   facts: FactRow[];
+  /** The lead's questions with no answer, the oldest first, each with its task's title. */
+  questions: AskedQuestion[];
+  /** His last answers (24 hours, five at most), the newest first. */
+  answered: AnsweredQuestion[];
+  questionsError: string;
 };
+
+const ANSWERED_MS = 24 * 3600_000;
+/** An answer no lead has taken is said again after this time: the pane drops a line written while no session listened. */
+export const SAY_AGAIN_MS = 10 * 60_000;
+const MEANDER_ASK = join(import.meta.dir, "../../bin/meander-ask");
 
 const COOKIE = "plan_session";
 const CHALLENGE = "plan_challenge";
@@ -86,6 +97,16 @@ function loadOrCreateAgentToken(stateDir: string): string {
   return tok;
 }
 
+/** The key pair that signs his answers: the private half stays in secrets/, bin/meander-ask checks with the public one. */
+function loadOrCreateAnswerKey(stateDir: string) {
+  const file = join(stateDir, "answers.key");
+  if (!existsSync(file)) writeFileSync(file, generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const own = createPrivateKey(readFileSync(file, "utf8"));
+  const pub = createPublicKey(own);
+  writeFileSync(join(stateDir, "answers.pub"), pub.export({ type: "spki", format: "pem" }), { mode: 0o600 });
+  return { own, pub };
+}
+
 function bearerMatches(req: Request, expected: string): boolean {
   const h = req.headers.get("authorization") ?? "";
   if (!h.startsWith("Bearer ")) return false;
@@ -102,7 +123,10 @@ export function theApp(cfg: Config) {
   const db = new MeanderDB(cfg.dbPath ?? join(cfg.stateDir, "meander.sqlite"));
   const agentToken = cfg.agentToken ?? loadOrCreateAgentToken(cfg.stateDir);
 
+  const answerKey = loadOrCreateAnswerKey(cfg.stateDir);
+
   const TASKS = join(cfg.planDir, "tasks.json");
+  const QUESTIONS = join(cfg.planDir, "questions.json");
   const APPROVALS = join(cfg.planDir, cfg.approvalsFile);
   const CORES = join(cfg.planDir, "cores.json");
   const ORACLE = join(cfg.planDir, "oracle.json");
@@ -120,6 +144,9 @@ export function theApp(cfg: Config) {
     slots: [],
     events: [],
     facts: [],
+    questions: [],
+    answered: [],
+    questionsError: "",
   };
 
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -129,6 +156,8 @@ export function theApp(cfg: Config) {
   let seen = "";
   let pending: ReturnType<typeof setTimeout> | null = null;
   let lastPlanViolations: PlanViolation[] = [];
+  let titles = new Map<string, string>();
+  const saidAt = new Map<string, number>();
 
   const refreshDynamicView = () => {
     const t = now();
@@ -187,6 +216,7 @@ export function theApp(cfg: Config) {
       const ts = now();
       let rejected: PlanViolation[] = [];
       if (Array.isArray(rawTasks)) {
+        titles = new Map((rawTasks as { id?: string; title?: string }[]).map((x) => [String(x?.id), String(x?.title ?? "")]));
         const res = db.replaceTasksFromJson(rawTasks, parsedTasks, ts);
         rejected = res.rejected;
       }
@@ -270,6 +300,72 @@ export function theApp(cfg: Config) {
     pending = setTimeout(() => { pending = null; append(theOrderMessage(cfg.who, view.tasks, view.words)); }, soonAfter(p));
     tell();
     return json({ ok: true, words });
+  }
+
+  /** Each look of questions.json: what stands on the phone, one push for a new question, and an answer no lead took is said again. */
+  function readTheQuestions(): boolean {
+    const was = JSON.stringify([view.questions, view.answered, view.questionsError]);
+    const t = now();
+    try {
+      const all = readQuestions(QUESTIONS) as FileQuestion[];
+      const good = all.filter(isAQuestion);
+      const his = good.filter((q) => isHis(q, answerKey.pub));
+      // An answer the app did not sign is no answer: the question still waits for him.
+      const open = good.filter((q) => q.state === "open" || (q.state === "answered" && !his.includes(q))).sort((a, b) => a.at.localeCompare(b.at));
+      const odd = all.length - good.length, forged = open.filter((q) => q.state === "answered").length;
+      view.questionsError = [odd ? `Вопросы: ${odd} не по формату, не показано` : "", forged ? `Вопросы: ${forged} с ответом без верной подписи, ответ не принят` : ""].filter(Boolean).join(". ");
+      view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options }) => ({ id, at, title: titles.get(task) || task, header, question, situation, before, was, now, options }));
+      view.answered = his.filter((q) => t - Date.parse(q.answeredAt!) < ANSWERED_MS).sort((a, b) => b.answeredAt!.localeCompare(a.answeredAt!)).slice(0, 5)
+        .map(({ id, question, answer, words, answeredAt }) => ({ id, question, answer: answer!, words, answeredAt: answeredAt! }));
+
+      // One push for one question, at once and never again, also after a restart: not under the ten-minute bound of push-rule.ts.
+      const pushed = new Set<string>(JSON.parse(db.getMeta("questions_pushed") ?? "[]"));
+      const fresh = view.questions.filter((q) => !pushed.has(q.id));
+      if (fresh.length) {
+        db.setMeta("questions_pushed", JSON.stringify([...all.map((q) => q.id).filter((id) => pushed.has(id)), ...fresh.map((q) => q.id)]));
+        for (const q of fresh) void cfg.send?.({ title: "Вопрос: " + q.title, body: q.question, lines: [q.question], url: "/?q=" + q.id, tag: q.id }).catch((e) => console.error("[push] not sent:", String(e).slice(0, 160)));
+      }
+      for (const q of his) {
+        if (q.takenAt || t - (saidAt.get(q.id) ?? Date.parse(q.answeredAt!)) < SAY_AGAIN_MS) continue;
+        saidAt.set(q.id, t);
+        append(theAnswerMessage(cfg.who, q, londonHour(q.answeredAt!), MEANDER_ASK));
+      }
+    } catch (e) {
+      view.questionsError = "Вопросы не прочитаны: " + String(e).slice(0, 140);
+    }
+    return JSON.stringify([view.questions, view.answered, view.questionsError]) !== was;
+  }
+
+  async function answer(req: Request): Promise<Response> {
+    if (Number(req.headers.get("content-length") ?? 0) > 16_384) return json({ error: "Слишком длинно." }, { status: 413 });
+    const b = await body<{ id?: unknown; label?: unknown; words?: unknown }>(req);
+    const own = b?.label === undefined;
+    if (typeof b?.id !== "string" || (own ? typeof b.words !== "string" || !b.words.trim() : typeof b.label !== "string" || b.words !== undefined)) return json({ error: "Нет ответа." }, { status: 400 });
+    if (own && (b.words as string).length > WORDS_MAX) return json({ error: `Слишком длинно: не больше ${WORDS_MAX} знаков.` }, { status: 413 });
+    let done: { q?: FileQuestion; error?: string; status?: number };
+    try {
+      done = changeQuestions(QUESTIONS, (all: FileQuestion[]) => {
+        const q = all.find((x) => x.id === b.id);
+        if (!q || !isAQuestion(q)) return { error: "Нет такого вопроса.", status: 404 };
+        if (isHis(q, answerKey.pub)) return { error: `ответ уже дан в ${londonHour(q.answeredAt!)}: «${q.words ?? q.answer}».`, status: 409 };
+        if (q.state === "withdrawn") return { error: "вопрос снят, ответ не нужен.", status: 409 };
+        if (!own && !q.options.some((o) => o.label === b.label)) return { error: "Нет такого ответа.", status: 400 };
+        delete q.takenAt;
+        delete q.words;
+        Object.assign(q, { state: "answered", answer: own ? OWN_ANSWER : b.label, ...(own ? { words: b.words } : {}), answeredAt: new Date(now()).toISOString() });
+        q.sig = signed(q, answerKey.own);
+        return { q };
+      });
+    } catch (e) {
+      return json({ error: String(e instanceof Error ? e.message : e).slice(0, 160) }, { status: 503 });
+    }
+    if (!done.q) { if (readTheQuestions()) tell(); return json({ error: done.error }, { status: done.status }); }
+    // The file holds the answer now; a line that cannot be written is said again by readTheQuestions.
+    try { append(theAnswerMessage(cfg.who, done.q, londonHour(done.q.answeredAt!), MEANDER_ASK)); } catch (e) { console.error("[answer] not said:", String(e).slice(0, 160)); }
+    emitEvent({ kind: "answer", task_id: done.q.task, actor: cfg.who.owner, summary: `${cfg.who.owner} ответил: «${done.q.question}»` });
+    readTheQuestions();
+    tell();
+    return json({ ok: true });
   }
 
   async function body<T>(req: Request): Promise<T | null> {
@@ -498,6 +594,14 @@ export function theApp(cfg: Config) {
       }
     }
 
+    // An answer to a question is the owner's word: only his own signed-in browser gives it. The machine's token, which every
+    // program of this box can read, opens every other route and never this one.
+    if (path === "/api/answer" && req.method === "POST") {
+      if (req.headers.has("authorization") || !store.aSessionHolds(cookieOf(req, COOKIE), now())) return json({ error: "Нужен вход." }, { status: 401 });
+      if (!sameOrigin(req)) return json({ error: "Не тот запрос." }, { status: 403 });
+      return answer(req);
+    }
+
     // The gate: every other route needs a valid browser session OR bearer token.
     if (!isAuthed(req)) {
       if (req.method === "GET" && (path === "/" || path === "/index.html")) return Response.redirect(cfg.origin + "/signin", 302);
@@ -577,5 +681,5 @@ export function theApp(cfg: Config) {
     return json({ error: "Нет такого адреса." }, { status: 404 });
   }
 
-  return { fetch, view, store, db, readThePlan, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
+  return { fetch, view, store, db, readThePlan, readTheQuestions, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
 }
