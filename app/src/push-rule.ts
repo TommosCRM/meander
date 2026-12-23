@@ -10,7 +10,8 @@ export const THE_BOUND_MS = 10 * 60_000;
 export const STILL_FOR_MS = 4 * 3600_000;
 
 export type ALook = { tasks: Task[]; words: Words; live: Live; conflicts: ReadonlySet<string> };
-export type APush = { title: string; body: string; lines: string[] };
+/** url and tag: a push that opens its own thing (a question) and does not replace the push of the plan. */
+export type APush = { title: string; body: string; lines: string[]; url?: string; tag?: string };
 
 const RED = /тесты красные|смысловая проверка отказала/;
 

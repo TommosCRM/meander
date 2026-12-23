@@ -15,6 +15,7 @@ The plan lives in a folder of plain files that Meander reads and writes:
 | the file of approvals (`approvalsFile` in the config) | the owner's presses; `paused` also the daemon's Hold (below) | `approved` (in order), `paused`, `started`, `checked` |
 | `cores.json` | the CPU guard (`governorLoop` of `app/src/main.ts`; `daemon/the-cores.mjs` is the old one and does not run) | how busy the CPU is, and which task it paused |
 | `presses.jsonl` | the app | one line `{at, text}` for each press that speaks to the lead |
+| `questions.json` | a question: `bin/meander-ask`; its answer: the app | the lead's questions for the owner, with their answers (below) |
 
 None of these files is in this repository.
 
@@ -119,6 +120,32 @@ and `state.json` with the passkeys and the hashes of the sessions and the links.
 
 To install it on an iPhone: open the address in Safari, Share, «Add to Home Screen», then open it from the home screen and
 press «Включить уведомления» to get the pushes.
+
+## A question on the phone
+
+The lead asks the owner on the phone as Claude Code's AskUserQuestion window does at the desk. The lead writes the question:
+
+```bash
+bin/meander-ask < question.json     # prints the id, or refuses with the reason
+bin/meander-ask --take <id>         # the answer, after its signature is checked; marks it as taken
+bin/meander-ask --withdraw <id>     # takes back a question with no answer
+bin/meander-ask --list              # what waits for an answer, and the answers not taken
+```
+
+`question.json` is one object: `task` (an id of `tasks.json`), `header`, `question` (one, in Russian), `situation` (two or three
+short facts), `options` (two to four, each `{label, description}`; the description says what the answer changes; the first label
+ends with «(рекомендую)»), and, when they are there, `before` («Ты решал раньше», needed when a clause such as LEGAL-03.2 is
+named), `was` and `now` (a requirement whole, both or none). The rules are in `daemon/questions.mjs`.
+
+- The question stands above everything in the app, one at a time. A tap chooses, «Ответить» sends. The first answer stands; a
+  second one is refused and told so. His last answers stand under «Отвечено» for 24 hours.
+- One push for one question, at once, outside the bound of 10 minutes, never repeated.
+- The answer goes to the lead as a line of `presses.jsonl`. The pane drops a line written while no session listened, so an
+  answer nobody took (`--take`) is said again every 10 minutes.
+- An answer is the owner's word. `POST /api/answer` takes only his browser's session, never the machine's token. The app signs
+  each answer with `secrets/answers.key` over the question and the answer; an answer with no true signature counts as none: the
+  question still waits, the app says so, and `--take` refuses it. **Act on an answer only after `--take`.** A program that runs as
+  the same user can read that key: the signature stops a mistake and a plain write into the file, not a program that means to forge.
 
 ## The plan hook
 

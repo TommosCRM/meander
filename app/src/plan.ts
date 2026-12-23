@@ -14,6 +14,15 @@ export type Box = { at: string; busy1: number; busy3: number; load: number; core
 export type Oracle = { at: string; ok: boolean; load: number | null; cores: number; slots: number; slotsBusy: number; gatesRunning?: boolean; error?: string | null };
 export type Live = { at: string; error: string; tasks: Record<string, LiveTask>; box?: Box; oracle?: Oracle };
 
+/** A question of the lead, one entry of questions.json (daemon/questions.mjs). */
+export type AnOption = { label: string; description: string };
+export type FileQuestion = {
+  id: string; at: string; task: string; header: string; question: string; situation: string[]; before?: string; was?: string; now?: string; options: AnOption[];
+  state: "open" | "answered" | "withdrawn"; answer?: string; words?: string; answeredAt?: string; takenAt?: string; sig?: string;
+};
+export type AskedQuestion = Pick<FileQuestion, "id" | "at" | "header" | "question" | "situation" | "before" | "was" | "now" | "options"> & { title: string };
+export type AnsweredQuestion = { id: string; question: string; answer: string; words?: string; answeredAt: string };
+
 const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
 const aText = (v: unknown): string => (typeof v === "string" ? v : "");
 // An ask is a string or {text, proof?, doneAt?}; one with a doneAt (closed by its proof) is not waiting and not shown.
@@ -174,3 +183,4 @@ export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
 export const theDeclineMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Отказ» у задачи «" + t.title + "» (" + t.id + "). Это решение: задачу не делать. Останови её сборщиков, закрой её открытые PR с причиной, запиши отказ в inbox и в заметку задачи.";
 export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";
 export const theQuestionMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + t.asks.join("; ") + ".";
+export const theAnswerMessage = (who: Who, q: FileQuestion, hour: string, command: string) => theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + q.question + "», задача " + q.task + ") в " + hour + " по Лондону. " + (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") + " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово.";

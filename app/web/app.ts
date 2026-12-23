@@ -1,5 +1,5 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
-import { barOf, canDecline, sectionsOf, whatItWaitsFor, type Live, type Step, type Task, type Words } from "../src/plan";
+import { barOf, canDecline, sectionsOf, whatItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -75,6 +75,9 @@ type View = {
   slots?: Slot[];
   events?: EventItem[];
   facts?: FactItem[];
+  questions?: AskedQuestion[];
+  answered?: AnsweredQuestion[];
+  questionsError?: string;
 };
 type Tab = "queue" | "now" | "servers" | "feed";
 
@@ -86,6 +89,7 @@ let beat = 0;
 let saying = "";
 const FOLD_KEY = "meander.folds";
 const defaultFolds: Record<string, boolean> = {
+  answered: true,
   ok: true,
   hold: true,
   waits: true,
@@ -203,6 +207,7 @@ function drawHeader(v: View, now: number): string {
   const problems: string[] = [];
   if (v.error) problems.push(v.error);
   if (l.error) problems.push(l.error);
+  if (v.questionsError) problems.push(v.questionsError);
   if (l.at && now - Date.parse(l.at) > STALE_MS) problems.push(`Живые данные старше минуты (${fmtAge(now - Date.parse(l.at))}).`);
   for (const f of staleFacts) {
     const age = f.observed_at ? fmtAge(now - f.observed_at) : "никогда";
@@ -376,8 +381,82 @@ function drawFeed(v: View): string {
   return h;
 }
 
+// ---- The lead's question (Yura, 23 Dec 2026), above everything. It stands in its own element, drawn again only when it
+// changes: the rest is drawn every second, and a field drawn again loses its keyboard. ----
+const asking = document.getElementById("questions")!;
+const OWN = "own";
+let asked = new URLSearchParams(globalThis.location?.search ?? "").get("q") ?? "";
+let choice = ""; // "" nothing yet, the index of an option, or OWN
+let ownWords = "";
+let sending = false;
+let refused = "";
+let drawnQuestion = "";
+
+const theQuestion = (): AskedQuestion | undefined => { const all = view?.questions ?? []; return all.find((q) => q.id === asked) ?? all[0]; };
+
+function drawQuestion() {
+  const all = view?.questions ?? [], q = theQuestion();
+  if (q?.id !== asked) { asked = q?.id ?? ""; choice = ""; ownWords = ""; }
+  let h = refused ? `<p class="red">${esc(refused)}</p>` : "";
+  if (q) {
+    const option = (key: string, label: string, line: string) =>
+      `<button class="option${choice === key ? " chosen" : ""}" role="radio" aria-checked="${choice === key}" data-act="choose" data-id="${key}"><b>${esc(label)}</b>${line ? `<span class="dim">${esc(line)}</span>` : ""}</button>`;
+    h += `<div class="card question"><div class="card-head"><b>${esc(q.title)}</b>${all.length > 1 ? `<button class="act next" data-act="next" data-id="" aria-label="Следующий вопрос">${all.indexOf(q) + 1} из ${all.length} ›</button>` : ""}</div>`;
+    h += q.situation.map((s) => `<p>${esc(s)}</p>`).join("");
+    if (q.before) h += `<p class="dim">Ты решал раньше: ${esc(q.before.replace(/^ты решал раньше:\s*/i, ""))}</p>`;
+    if (q.was && q.now) h += `<h3>Было</h3><p class="clause">${esc(q.was)}</p><h3>Стало</h3><p class="clause">${esc(q.now)}</p>`;
+    h += `<p class="ask">${esc(q.question)}</p><div role="radiogroup">${q.options.map((o, i) => option(String(i), o.label, o.description)).join("")}${option(OWN, "Свой ответ", "")}</div>`;
+    if (choice === OWN) h += '<textarea id="own" rows="3" maxlength="2000" placeholder="Напиши ответ" aria-label="Свой ответ"></textarea>';
+    h += '<div class="send"><button class="act primary" data-act="answer" data-id="">Ответить</button></div></div>';
+  }
+  if (h !== drawnQuestion) {
+    const typing = document.activeElement?.id === "own";
+    drawnQuestion = h;
+    asking.innerHTML = h;
+    const field = asking.querySelector?.("#own") as HTMLTextAreaElement | null;
+    if (field) { field.value = ownWords; if (typing) field.focus(); }
+  }
+  const send = asking.querySelector?.('[data-act="answer"]') as HTMLButtonElement | null;
+  if (send) send.disabled = sending || !choice || (choice === OWN && !ownWords.trim());
+}
+
+asking.oninput = (e) => { ownWords = (e.target as HTMLTextAreaElement).value; drawQuestion(); };
+asking.onclick = async (e) => {
+  const b = (e.target as HTMLElement).closest("button[data-act]") as HTMLButtonElement | null;
+  const q = theQuestion();
+  if (!b || !q || sending) return;
+  const act = b.dataset.act;
+  refused = "";
+  if (act === "choose") {
+    choice = b.dataset.id!;
+    drawQuestion();
+    if (choice === OWN) (asking.querySelector?.("#own") as HTMLElement | null)?.focus();
+  } else if (act === "next") {
+    const all = view!.questions!;
+    asked = all[(all.indexOf(q) + 1) % all.length]!.id;
+    choice = ownWords = "";
+    drawQuestion();
+    window.scrollTo?.(0, 0);
+  } else if (act === "answer" && choice) {
+    const given = choice === OWN ? { words: ownWords } : { label: q.options[Number(choice)]!.label };
+    sending = true;
+    drawQuestion();
+    try { refused = await post("/api/answer", { id: q.id, ...given }); } catch { refused = "Не записано: нет связи. Ответ остался здесь."; }
+    saying = "";
+    sending = false;
+    if (!refused) window.scrollTo?.(0, 0);
+    else setTimeout(() => { refused = ""; drawQuestion(); }, 10_000);
+    draw();
+  }
+};
+
+const hourOf = (at: string) => new Date(at).toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
+const drawAnswered = (all: AnsweredQuestion[]) =>
+  all.map((a) => `<div class="row"><p><span class="dim">${hourOf(a.answeredAt)}</span> ${esc(a.question)}</p><p class="green">${esc(a.words ?? a.answer)}</p></div>`).join("");
+
 function draw() {
   if (!view) return;
+  drawQuestion();
   const v = view, w = v.words;
   const now = Date.now();
   const byId = new Map(v.tasks.map((t) => [t.id, t]));
@@ -407,6 +486,8 @@ function draw() {
         : empty ? `<p class="dim">${empty}</p>` : "";
       return `<details class="fold"${open ? " open" : ""} data-fold="${key}"><summary><h2>${title} (${ids.length})</h2></summary>${body}</details>`;
     };
+    const answered = v.answered ?? [];
+    if (answered.length) h += `<details class="fold"${foldsOpen.answered ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
     h += section("ok", "Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
     if (s.hold.length) h += section("hold", "Hold", s.hold);
     h += section("waits", "Ждёт вашего утверждения", s.waits);
@@ -430,11 +511,12 @@ function draw() {
   });
 }
 
-async function post(path: string, body: unknown) {
+async function post(path: string, body: unknown): Promise<string> {
   const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (r.status === 401) location.replace("/signin");
   const j = await r.json().catch(() => ({}));
   saying = r.ok ? "" : "Не записано: " + (j.error ?? r.status);
+  return saying;
 }
 
 root.addEventListener("click", async (e) => {
@@ -471,4 +553,14 @@ function listen() {
 }
 listen();
 setInterval(() => { beat++; draw(); }, 1000);
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  // A tap on the push of a question, with the app already open: that question comes up.
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    const id = e.data?.question;
+    if (typeof id !== "string") return;
+    if (id !== asked) { asked = id; choice = ownWords = ""; }
+    drawQuestion();
+    window.scrollTo(0, 0);
+  });
+}

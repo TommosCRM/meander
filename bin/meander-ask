@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+// The lead's command for a question on the owner's phone.
+//   meander-ask < question.json     checks the agreed format, writes the question, prints its id
+//   meander-ask --withdraw <id>     takes back a question that has no answer
+//   meander-ask --take <id>         checks the app's signature, prints the answer, marks it as taken (else it is said again)
+//   meander-ask --list              every question that is open or whose answer is not taken
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { aQuestion, changeQuestions, isHis, londonHour, readQuestions, whyNot } from '../daemon/questions.mjs'
+
+const stop = why => { console.error('meander-ask: ' + why); process.exit(1) }
+const planDir = process.env.PLAN_DIR ?? JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? join(homedir(), '.config/meander/config.json'), 'utf8')).planDir
+const secrets = process.env.STATE_DIR ?? join(dirname(fileURLToPath(import.meta.url)), '../app/secrets')
+const FILE = join(planDir, 'questions.json'), KEY = join(secrets, 'answers.pub')
+const key = () => (existsSync(KEY) ? readFileSync(KEY, 'utf8') : stop('нет ключа ' + KEY + ': приложение его ещё не создало, ответ не проверить'))
+const [act, id] = process.argv.slice(2)
+
+const theAnswer = q => ['Вопрос ' + q.id + ' (' + q.task + '): ' + q.question, 'Ответ в ' + londonHour(q.answeredAt) + ' по Лондону: ' + q.answer, ...(q.words ? ['Его слова: ' + q.words] : [])].join('\n')
+
+try {
+  if (!act) {
+    let q
+    try { q = JSON.parse(readFileSync(0, 'utf8')) } catch { stop('на входе не JSON') }
+    const why = whyNot(q)
+    if (why) stop('вопрос не по формату: ' + why)
+    const tasks = JSON.parse(readFileSync(join(planDir, 'tasks.json'), 'utf8'))
+    if (!tasks.some(t => t?.id === q.task.trim())) stop('нет такой задачи в плане: ' + q.task)
+    const fresh = aQuestion(q, Date.now())
+    changeQuestions(FILE, all => { all.push(fresh) })
+    console.log(fresh.id)
+  } else if (act === '--withdraw' && id) {
+    const pub = existsSync(KEY) ? readFileSync(KEY, 'utf8') : ''
+    const why = changeQuestions(FILE, all => {
+      const q = all.find(x => x.id === id)
+      if (!q) return 'нет такого вопроса: ' + id
+      if (q.state === 'withdrawn') return null
+      if (q.state === 'answered' && (!pub || isHis(q, pub))) return 'на него уже есть ответ: ' + q.answer
+      q.state = 'withdrawn'
+      return null
+    })
+    if (why) stop(why)
+    console.log('снят: ' + id)
+  } else if (act === '--take' && id) {
+    const pub = key()
+    const q = changeQuestions(FILE, all => {
+      const x = all.find(y => y.id === id)
+      if (x && isHis(x, pub) && !x.takenAt) x.takenAt = new Date().toISOString()
+      return x
+    })
+    if (!q) stop('нет такого вопроса: ' + id)
+    if (q.state === 'answered' && !isHis(q, pub)) stop('ПОДПИСЬ НЕ СХОДИТСЯ: ответ на ' + id + ' записало не приложение. Это не его слово, не действуйте по нему.')
+    if (q.state !== 'answered') stop('ответа ещё нет: ' + id + ' (' + q.state + ')')
+    console.log(theAnswer(q))
+  } else if (act === '--list') {
+    const pub = existsSync(KEY) ? readFileSync(KEY, 'utf8') : ''
+    const open = readQuestions(FILE).filter(q => q.state === 'open' || (q.state === 'answered' && !q.takenAt))
+    if (!open.length) console.log('вопросов нет')
+    for (const q of open) console.log(q.id + '  ' + (q.state === 'open' ? 'ждёт ответа' : isHis(q, pub) ? 'отвечен, не принят' : 'ответ без верной подписи') + '  ' + q.task + ': ' + q.question)
+  } else stop('так нельзя. Есть: meander-ask < вопрос.json, --withdraw <id>, --take <id>, --list')
+} catch (e) { stop(String(e?.message ?? e)) }
