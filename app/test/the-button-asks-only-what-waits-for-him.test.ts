@@ -71,11 +71,11 @@ describe("the phone's server", () => {
     expect(await ask("word")).toBe(200);
     expect(said()[0]).toEndWith("первый из: какой порог брать.");
   });
-  it("an open question of the task can be asked, by its id; a withdrawn one, or one of another task, cannot", async () => {
+  it("a press at an open question of the task orders nothing; a withdrawn one, or one of another task, cannot", async () => {
     questions(QUESTION);
     expect(await ask("none")).toBe(400);
     expect(await ask("open")).toBe(200);
-    expect(said()[0]).toContain("«Берём А?» (q-0000000a, уже стоит в Meander)");
+    expect(said()).toEqual([]);
     questions({ ...QUESTION, state: "withdrawn" });
     expect(await ask("open")).toBe(400);
   });
@@ -97,7 +97,7 @@ describe("the phone", () => {
   const look = (questions: object[] = [], paused: string[] = []) => stream.onmessage!({ data: JSON.stringify(view(questions, paused)) });
   const row = (id: string) => root.innerHTML.split('<div class="row').find((r) => r.includes('data-act="open" data-id="' + id + '"'))!;
   const opened = async (id: string) => { if (!row(id).startsWith(" open")) await root.click!({ target: { closest: () => ({ dataset: { act: "open", id }, disabled: false }) } }); return row(id); };
-  const BUTTON = "Задать вопрос";
+  const BUTTON = "Задать вопрос", READY = "Ответить на вопрос";
 
   it("a blocked task that waits for another says whom, closed and opened, in no red and with no button", async () => {
     look();
@@ -126,10 +126,10 @@ describe("the phone", () => {
     look();
     expect(await opened("open")).not.toContain(BUTTON);
     look([{ ...QUESTION, title: "Open" }]);
-    expect(await opened("open")).toContain(BUTTON);
+    expect(await opened("open")).toContain(READY);
     expect(await opened("none")).not.toContain(BUTTON);
     look([{ ...QUESTION, title: "Open" }], ["open", "peer"]);
-    expect(await opened("open")).toContain(BUTTON);
+    expect(await opened("open")).toContain(READY);
     const held = await opened("peer");
     expect(held).not.toContain(BUTTON);
     expect(held).toContain("Ждёт: Тойто — две правки цены");

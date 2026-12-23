@@ -16,7 +16,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, ti
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import {
-  type AnsweredQuestion, type AskedQuestion, type FileQuestion, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
+  LATE_MS, type AnsweredQuestion, type AskedQuestion, type FileQuestion, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
   theStillUnclearMessage, theAnswerMessage, soonAfter, tasksOf, waitsForHim, approvalsOf, type Live, type Press, type Task, type Words,
 } from "./plan";
 import {
@@ -66,6 +66,8 @@ export type ViewV2 = {
   /** His last answers (24 hours, five at most), the newest first. */
   answered: AnsweredQuestion[];
   questionsError: string;
+  /** The tasks where he pressed «Задать вопрос» and no question came yet: the moment of the press, by the task's id. */
+  awaited: Record<string, string>;
 };
 
 const ANSWERED_MS = 24 * 3600_000;
@@ -152,6 +154,7 @@ export function theApp(cfg: Config) {
     questions: [],
     answered: [],
     questionsError: "",
+    awaited: JSON.parse(db.getMeta("awaited") ?? "{}"),
   };
 
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -307,9 +310,25 @@ export function theApp(cfg: Config) {
     return json({ ok: true, words });
   }
 
+  function keepAwaited(awaited: Record<string, string>) {
+    view.awaited = awaited;
+    db.setMeta("awaited", JSON.stringify(awaited));
+  }
+
+  /** «Задать вопрос»: a question that stands needs no order, and one order is enough while the lead writes. */
+  function askTheLead(t: Task) {
+    readTheQuestions();
+    const at = now(), before = view.awaited[t.id];
+    if (view.questions.some((q) => q.task === t.id) || (before && at - Date.parse(before) < LATE_MS)) return;
+    append(theQuestionMessage(cfg.who, t, MEANDER_ASK));
+    keepAwaited({ ...view.awaited, [t.id]: new Date(at).toISOString() });
+    emitEvent({ kind: "say", task_id: t.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ask «${t.title}»` });
+  }
+
   /** Each look of questions.json: what stands on the phone, one push for a new question, and an answer no lead took is said again. */
   function readTheQuestions(): boolean {
-    const was = JSON.stringify([view.questions, view.answered, view.questionsError]);
+    const theView = () => JSON.stringify([view.questions, view.answered, view.questionsError, view.awaited]);
+    const was = theView();
     const t = now();
     try {
       const all = readQuestions(QUESTIONS) as FileQuestion[];
@@ -322,6 +341,13 @@ export function theApp(cfg: Config) {
       view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options, desk }) => ({ id, at, task, title: titles.get(task) || task, header, question, situation, before, was, now, options, desk }));
       view.answered = his.filter((q) => t - Date.parse(q.answeredAt!) < ANSWERED_MS).sort((a, b) => b.answeredAt!.localeCompare(a.answeredAt!)).slice(0, 5)
         .map((q) => ({ id: q.id, question: theLineOf(q), answer: q.answer!, words: q.words, answeredAt: q.answeredAt! }));
+
+      // His wait ends with a question of the task, when the task asks him nothing more, and after a day.
+      const waits = Object.entries(view.awaited).filter(([id, at]) => {
+        const task = view.tasks.find((x) => x.id === id);
+        return (!view.tasks.length || (task && waitsForHim(task))) && t - Date.parse(at) < ANSWERED_MS && !view.questions.some((q) => q.task === id) && !good.some((q) => q.task === id && q.at > at);
+      });
+      if (waits.length < Object.keys(view.awaited).length) keepAwaited(Object.fromEntries(waits));
 
       // One push for one question, at once and never again, also after a restart: not under the ten-minute bound of push-rule.ts.
       const pushed = new Set<string>(JSON.parse(db.getMeta("questions_pushed") ?? "[]"));
@@ -338,7 +364,7 @@ export function theApp(cfg: Config) {
     } catch (e) {
       view.questionsError = "Вопросы не прочитаны: " + String(e).slice(0, 140);
     }
-    return JSON.stringify([view.questions, view.answered, view.questionsError]) !== was;
+    return theView() !== was;
   }
 
   async function answer(req: Request): Promise<Response> {
@@ -686,8 +712,11 @@ export function theApp(cfg: Config) {
         const b = await body<{ kind?: string; id?: string }>(req);
         const t = view.tasks.find((x) => x.id === b?.id);
         if (!t || (b?.kind !== "unclear" && b?.kind !== "ask") || (b.kind === "ask" && !waitsForHim(t, view.questions))) return json({ error: "Нет такой задачи или кнопки." }, { status: 400 });
-        append(b.kind === "ask" ? theQuestionMessage(cfg.who, t, view.questions.filter((q) => q.task === t.id).map((q) => ({ id: q.id, line: theLineOf(q) }))) : theStillUnclearMessage(cfg.who, t));
-        emitEvent({ kind: "say", task_id: t.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ${b.kind} «${t.title}»` });
+        if (b.kind === "ask") askTheLead(t);
+        else {
+          append(theStillUnclearMessage(cfg.who, t));
+          emitEvent({ kind: "say", task_id: t.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ${b.kind} «${t.title}»` });
+        }
         tell();
         return json({ ok: true });
       }

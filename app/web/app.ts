@@ -1,5 +1,5 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
-import { barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
+import { LATE_MS, barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -78,6 +78,7 @@ type View = {
   questions?: AskedQuestion[];
   answered?: AnsweredQuestion[];
   questionsError?: string;
+  awaited?: Record<string, string>;
 };
 type Tab = "queue" | "now" | "servers" | "feed";
 
@@ -271,6 +272,7 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
   const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
 
   const asksHim = waitsForHim(t, v.questions);
+  const question = v.questions?.some((q) => q.task === t.id) ? button("Ответить на вопрос", "answer-it", t.id, "primary") : button("Задать вопрос", "ask", t.id);
   // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
   const waitsFor = t.status !== "done" && (held.has(t.id) || (t.status === "blocked" && !asksHim)) ? whomItWaitsFor(t) : "";
   const st = mine ? stateOf() : null;
@@ -301,11 +303,11 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
     if (t.status !== "done" && held.has(t.id)) {
       if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
       if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (asksHim) b.push(button("Задать вопрос", "ask", t.id));
+      if (asksHim) b.push(question);
     } else if (t.status !== "done") {
       if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
       if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (asksHim) b.push(button("Задать вопрос", "ask", t.id));
+      if (asksHim) b.push(question);
       if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
       if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
       if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));
@@ -395,16 +397,61 @@ let sending = false;
 let refused = "";
 let drawnQuestion = "";
 
-const theQuestion = (): AskedQuestion | undefined => { const all = view?.questions ?? []; return all.find((q) => q.id === asked) ?? all[0]; };
+/** A press of «Задать вопрос» on its way to the server: the phone says at once what happens. */
+const pressing: Record<string, string> = {};
+/** One place for the question and for the wait of it: the questions that stand, then the tasks whose question the lead writes now. */
+type Card = { id: string; title: string; question?: AskedQuestion; pressedAt?: string };
+function theCards(): Card[] {
+  const stand = view?.questions ?? [];
+  const waits = Object.entries({ ...view?.awaited, ...pressing }).filter(([id]) => !stand.some((q) => q.task === id));
+  return [...stand.map((question) => ({ id: question.id, title: question.title, question })), ...waits.map(([id, pressedAt]) => ({ id, title: view!.tasks.find((t) => t.id === id)?.title ?? id, pressedAt }))];
+}
+const theCard = (all = theCards()): Card | undefined => all.find((c) => c.id === asked) ?? all[0];
+/** Brings a card up at the place of the questions, on top of the page. */
+function open(id: string) {
+  if (id !== asked) { asked = id; choice = ownWords = ""; }
+  drawQuestion();
+  window.scrollTo?.(0, 0);
+}
+function refuse(words: string) {
+  refused = words;
+  if (words) setTimeout(() => { if (refused === words) { refused = ""; drawQuestion(); } }, 10_000);
+}
+/** «Задать вопрос»: the wait stands at once; the order goes to the lead once in three minutes. */
+async function askTheLead(task: string) {
+  const before = view?.awaited?.[task];
+  refused = "";
+  if (pressing[task] || (before && Date.now() - Date.parse(before) < LATE_MS)) return open(task);
+  const at = new Date().toISOString();
+  pressing[task] = at;
+  open(task);
+  let why: string;
+  try { why = await post("/api/say", { kind: "ask", id: task }); } catch { why = "Не записано: нет связи. Нажми ещё раз."; }
+  saying = "";
+  delete pressing[task];
+  if (why) refuse(why);
+  else if (view) view.awaited = { ...view.awaited, [task]: at };
+}
+/** The question he waits for opens by itself, unless he has begun an answer to another one. */
+function takeTheView(next: View) {
+  const waited = theCards().filter((c) => c.pressedAt).map((c) => c.id);
+  view = next;
+  const came = view.questions?.find((q) => waited.includes(q.task));
+  if (came && !choice && !sending) open(came.id);
+}
 
 function drawQuestion() {
-  const all = view?.questions ?? [], q = theQuestion();
-  if (q?.id !== asked) { asked = q?.id ?? ""; choice = ""; ownWords = ""; }
+  const all = theCards(), card = theCard(all), q = card?.question;
+  if (card?.id !== asked) { asked = card?.id ?? ""; choice = ""; ownWords = ""; }
   let h = refused ? `<p class="red">${esc(refused)}</p>` : "";
+  if (card) h += `<div class="card question"><div class="card-head"><b>${esc(card.title)}</b>${all.length > 1 ? `<button class="act next" data-act="next" data-id="" aria-label="Следующий вопрос">${all.indexOf(card) + 1} из ${all.length} ›</button>` : ""}</div>`;
+  if (card?.pressedAt) {
+    const late = Date.now() - Date.parse(card.pressedAt) >= LATE_MS;
+    h += `<p class="ask" role="status">${late ? "Вопрос ещё не готов: лид занят." : "Лид пишет вопрос. Он появится здесь."}</p>${late ? `<p class="dim">Ты нажал «Задать вопрос» в ${hourOf(card.pressedAt)}.</p>` : ""}</div>`;
+  }
   if (q) {
     const option = (key: string, label: string, line: string) =>
       `<button class="option${choice === key ? " chosen" : ""}" role="radio" aria-checked="${choice === key}" data-act="choose" data-id="${key}"><b>${esc(label)}</b>${line ? `<span class="dim">${esc(line)}</span>` : ""}</button>`;
-    h += `<div class="card question"><div class="card-head"><b>${esc(q.title)}</b>${all.length > 1 ? `<button class="act next" data-act="next" data-id="" aria-label="Следующий вопрос">${all.indexOf(q) + 1} из ${all.length} ›</button>` : ""}</div>`;
     h += q.situation.map((s) => `<p>${esc(s)}</p>`).join("");
     if (q.before) h += `<p class="dim">Ты решал раньше: ${esc(q.before.replace(/^ты решал раньше:\s*/i, ""))}</p>`;
     if (q.was && q.now) h += `<h3>Было</h3><p class="clause">${esc(q.was)}</p><h3>Стало</h3><p class="clause">${esc(q.now)}</p>`;
@@ -426,8 +473,8 @@ function drawQuestion() {
 asking.oninput = (e) => { ownWords = (e.target as HTMLTextAreaElement).value; drawQuestion(); };
 asking.onclick = async (e) => {
   const b = (e.target as HTMLElement).closest("button[data-act]") as HTMLButtonElement | null;
-  const q = theQuestion();
-  if (!b || !q || sending) return;
+  const all = theCards(), card = theCard(all), q = card?.question;
+  if (!b || !card || sending) return;
   const act = b.dataset.act;
   refused = "";
   if (act === "choose") {
@@ -435,20 +482,15 @@ asking.onclick = async (e) => {
     drawQuestion();
     if (choice === OWN) (asking.querySelector?.("#own") as HTMLElement | null)?.focus();
   } else if (act === "next") {
-    const all = view!.questions!;
-    asked = all[(all.indexOf(q) + 1) % all.length]!.id;
-    choice = ownWords = "";
-    drawQuestion();
-    window.scrollTo?.(0, 0);
-  } else if (act === "answer" && choice) {
+    open(all[(all.indexOf(card) + 1) % all.length]!.id);
+  } else if (act === "answer" && choice && q) {
     const given = choice === OWN ? { words: ownWords } : { label: q.options[Number(choice)]!.label };
     sending = true;
     drawQuestion();
-    try { refused = await post("/api/answer", { id: q.id, ...given }); } catch { refused = "Не записано: нет связи. Ответ остался здесь."; }
+    try { refuse(await post("/api/answer", { id: q.id, ...given })); } catch { refuse("Не записано: нет связи. Ответ остался здесь."); }
     saying = "";
     sending = false;
     if (!refused) window.scrollTo?.(0, 0);
-    else setTimeout(() => { refused = ""; drawQuestion(); }, 10_000);
     draw();
   }
 };
@@ -530,8 +572,10 @@ root.addEventListener("click", async (e) => {
   if (act === "open") { chosen = chosen === id ? "" : id; draw(); return; }
   if (act === "tell") { told = id; draw(); return; }
   if (act === "push") { await turnOnPush(); draw(); return; }
+  if (act === "answer-it") { const q = view?.questions?.find((x) => x.task === id); if (q) open(q.id); return; }
+  if (act === "ask") { await askTheLead(id); draw(); return; }
   b.disabled = true;
-  if (act === "unclear" || act === "ask") await post("/api/say", { kind: act, id });
+  if (act === "unclear") await post("/api/say", { kind: act, id });
   else await post("/api/press", { kind: act, id });
   draw();
 });
@@ -548,7 +592,7 @@ async function turnOnPush() {
 
 function listen() {
   const es = new EventSource("/events");
-  es.onmessage = (m) => { view = JSON.parse(m.data); draw(); };
+  es.onmessage = (m) => { takeTheView(JSON.parse(m.data)); draw(); };
   es.onerror = async () => {
     const r = await fetch("/api/state");
     if (r.status === 401) { es.close(); location.replace("/signin"); }
@@ -562,8 +606,6 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", (e) => {
     const id = e.data?.question;
     if (typeof id !== "string") return;
-    if (id !== asked) { asked = id; choice = ownWords = ""; }
-    drawQuestion();
-    window.scrollTo(0, 0);
+    open(id);
   });
 }

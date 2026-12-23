@@ -99,7 +99,12 @@ What it does:
   one runner on the server, never one per phone;
 - a press writes the file of approvals as the pane does: the four lists change, every other field stays, with the moment
   of the write;
-- a press that speaks to the lead appends one line to `presses.jsonl`, in the pane's own words: «Задать вопрос», «Всё равно
+- the button of a task with an open question is «Ответить на вопрос»: the press brings that question up and orders nothing.
+  Without one it is «Задать вопрос»: the lead gets one order in three minutes, to put the question with `bin/meander-ask`, and
+  the phone says at the place of the questions «Лид пишет вопрос. Он появится здесь.», after three minutes «Вопрос ещё не готов:
+  лид занят.» with the hour of the press. The question that comes opens there by itself, and its push comes to a closed app.
+  The wait is kept over a restart; it ends with the question, when the task asks him nothing more, and after a day;
+- a press that speaks to the lead appends one line to `presses.jsonl`: «Задать вопрос», «Всё равно
   непонятно», and the order message that follows a press (15 s after the last press, 3 s after «Hold» or «Запуск»; it lists the order, then the held tasks after «Hold:»). The
   pane reads that file and passes each line to the lead;
 - pushes the phone only when a task becomes «Готово, проверяй», when a task's tests go red, when its pull request has a
