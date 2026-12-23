@@ -535,21 +535,94 @@ export function factsOfProcess(pid: number, proc = "/proc"): ProcessFacts | null
   } catch { return null; }
 }
 
-export function scanHeavyProcessesForTask(ownedTaskFn: (p: ProcessFacts) => string | null): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
-  const HEAVY = /vitest|\btsc\b|next build|eslint|playwright|review-before-push/;
+/** The commands the guard counts as heavy, by their text. Not an LLM's prompt (agy) nor meander-cli, whose text may only name «vitest». */
+const HEAVY = /vitest|\btsc\b|next build|eslint|playwright|review-before-push/;
+const isHeavy = (cmd: string) => HEAVY.test(cmd) && !/\bagy(?:-auto)?\b|meander-cli\b/.test(cmd);
+
+const nameOf = (arg = "") => arg.slice(arg.lastIndexOf("/") + 1);
+// A shell, or a program that only starts another and waits for it.
+const SHELL = /^-?(sh|bash|dash|zsh|timeout|env|nice|ionice|setsid|stdbuf)$/;
+// What carries a run to Oracle or reads its output: next to no core, though its text may name «vitest».
+const LIGHT = /^(ssh|rsync|tar|tail|head|grep|egrep|sed|awk|tee|cat)$/;
+const isOracleRun = (argv: string[]) => nameOf(argv[0]) === "oracle-run" || (SHELL.test(nameOf(argv[0])) && nameOf(argv[1]) === "oracle-run");
+
+/**
+ * The processes of each «oracle-run» that sends its work to Oracle: the wrapper, all it started, the shells that only wait for it
+ * and the readers of its output. They take almost no core here, so no pause holds them. A wrapper that fell back to this box has
+ * heavy work of its own under it: it is not here, and the pause holds it as any other run.
+ */
+export function oracleRuns(proc = "/proc"): Set<number> {
+  type Proc = { pid: number; parent: number; argv: string[] };
+  const out = new Set<number>(), all = new Map<number, Proc>(), kids = new Map<number, Proc[]>();
+  let entries: string[] = [];
+  try { entries = readdirSync(proc).filter((p) => /^[0-9]+$/.test(p)); } catch { return out; }
+  for (const p of entries) {
+    try { all.set(Number(p), { pid: Number(p), parent: 0, argv: readFileSync(`${proc}/${p}/cmdline`, "utf8").split("\0") }); } catch {}
+  }
+  if (![...all.values()].some((p) => isOracleRun(p.argv))) return out;
+  for (const p of all.values()) {
+    try { p.parent = parentOf(p.pid, proc); } catch { continue; }
+    kids.set(p.parent, [...(kids.get(p.parent) ?? []), p]);
+  }
+  const kidsOf = (p: Proc) => kids.get(p.pid) ?? [];
+  const treeOf = (p: Proc): Proc[] => [p, ...kidsOf(p).flatMap(treeOf)];
+  const light = (p: Proc) => LIGHT.test(nameOf(p.argv[0]));
+  const works = (p: Proc) => !isOracleRun(p.argv) && !light(p) && isHeavy(p.argv.join(" "));
+
+  const away: Proc[] = [], fellBack = new Set<number>();
+  for (const w of all.values()) {
+    if (!isOracleRun(w.argv) || isOracleRun(all.get(w.parent)?.argv ?? [])) continue; // a subshell of the wrapper wears its name
+    const tree = treeOf(w);
+    if (tree.some(works)) fellBack.add(w.pid);
+    else { away.push(w); for (const p of tree) out.add(p.pid); }
+  }
+  const waits = (p: Proc): boolean => SHELL.test(nameOf(p.argv[0]))
+    && kidsOf(p).some((k) => out.has(k.pid) || waits(k))
+    && kidsOf(p).every((k) => out.has(k.pid) || waits(k) || !(works(k) || fellBack.has(k.pid)));
+  for (const w of away) {
+    for (let p = all.get(w.parent); p && SHELL.test(nameOf(p.argv[0])); p = all.get(p.parent)) {
+      const alone = waits(p);
+      for (const k of kidsOf(p)) if (light(k)) out.add(k.pid);
+      if (!alone) break;
+      out.add(p.pid);
+    }
+  }
+  return out;
+}
+
+/** The name of the cgroup a paused task's processes stand in. */
+export const pauseGroupOf = (task: string) => `tommos-pause-${task.replace(/[^a-z0-9-]/gi, "")}`;
+
+/**
+ * Moves the processes of oracleRuns out of every pause they stand in: put there before this rule, or born in the group a pause left
+ * behind. move: the guard's own move of one process, false when it failed. Takes them off the lists of stopped, and answers whom it freed.
+ */
+export function freeTheOracleRuns(x: { runs: Set<number>; stopped: StoppedEntry[]; move: (pid: number) => boolean; proc?: string }): Array<{ task: string; title: string; pids: number[] }> {
+  const freed = new Map<StoppedEntry, number[]>();
+  for (const pid of x.runs) {
+    let group = "";
+    try { group = nameOf(readFileSync(`${x.proc ?? "/proc"}/${pid}/cgroup`, "utf8").trim()); } catch { continue; }
+    if (!group.startsWith("tommos-pause-") || !x.move(pid)) continue;
+    for (const s of x.stopped) {
+      s.pids = s.pids.filter((p) => p !== pid);
+      if (pauseGroupOf(s.task) === group) freed.set(s, [...(freed.get(s) ?? []), pid]);
+    }
+  }
+  return [...freed].map(([s, pids]) => ({ task: s.task, title: s.title, pids }));
+}
+
+/** The heavy processes of this box, each with its task. What oracle-run sent away is none of them (runs). */
+export function scanHeavyProcessesForTask(ownedTaskFn: (p: ProcessFacts) => string | null, proc = "/proc", runs = oracleRuns(proc)): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
   const out: Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> = [];
   let entries: string[] = [];
-  try { entries = readdirSync("/proc"); } catch { return out; }
+  try { entries = readdirSync(proc); } catch { return out; }
   for (const p of entries) {
-    if (!/^[0-9]+$/.test(p)) continue;
+    if (!/^[0-9]+$/.test(p) || runs.has(Number(p))) continue;
     try {
-      const a = readFileSync(`/proc/${p}/cmdline`, "utf8").replace(/\0/g, " ");
-      if (!HEAVY.test(a)) continue;
-      // Skip LLM prompt wrappers (agy/agy-auto) and meander-cli whose text may mention "vitest"/"playwright" literally.
-      if (/\bagy(?:-auto)?\b|meander-cli\b/.test(a)) continue;
-      const st = readFileSync(`/proc/${p}/status`, "utf8");
+      if (!isHeavy(readFileSync(`${proc}/${p}/cmdline`, "utf8").replace(/\0/g, " "))) continue;
+      const st = readFileSync(`${proc}/${p}/status`, "utf8");
       if (!/^Uid:\s+1000\b/m.test(st)) continue;
-      const f = factsOfProcess(Number(p));
+      const f = factsOfProcess(Number(p), proc);
       if (!f || f.cwd.startsWith("/home/claude/actions-runner")) continue;
       out.push({ pid: f.pid, cwd: f.cwd, cmd: f.cmd, task: ownedTaskFn(f), pids: f.pids });
     } catch {}

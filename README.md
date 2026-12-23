@@ -212,6 +212,10 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   the turn of the walks of the screens (`the-walk-of-the-screens.lock`). A child `flock` of the walk holds that turn, so the guard
   looks for the `flock` and spares the walk that started it, what the walk started (its browser) and what it runs under (23 Dec
   2026: a frozen walk kept the turn, and every other walk waited 20 minutes and failed).
+- An `oracle-run` that sends its work to Oracle takes almost no core here: the wrapper, what it started (ssh, rsync), the shell that
+  only waits for it and the reader of its output (`| tail`) are never frozen and are not counted for their task. One that stands in a
+  pause goes to the group `tommos-oracle-run` at the guard's next look. A wrapper that fell back to this box is heavy, and the
+  pause holds it (23 Dec 2026: a paused task's run stood frozen before it asked for its slot, and kept one of the three slots).
 - The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
   flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
