@@ -221,20 +221,34 @@ describe("Anti-thrash Governor & Slot Admission", () => {
     expect(decision.action).toBe("unfreeze");
   });
 
-  test("admitSlot routes vitest to Oracle when idle, refuses on gates, enforces Hetzner RAM floor", () => {
+  test("admitSlot routes vitest to Oracle by free cores and RAM (even beside gates), caps concurrent builders with gates, and enforces Hetzner RAM floor", () => {
     const now = 1_000_000;
     const hetzner = baseHost({ ts: now, ram_avail_mb: 24_000 });
-    const oracle = baseHost({ host: "oracle", ts: now, cores: 4, load1: 1.2, gates_running: false, slots_total: 2 });
+    const oracle = baseHost({ host: "oracle", ts: now, cores: 4, load1: 1.2, ram_avail_mb: 16_000, gates_running: false, slots_total: 3 });
 
     expect(admitSlot({ requestedHost: "auto", kind: "vitest", hetzner, oracle, hetznerSlots: [], oracleSlots: [], now }).host).toBe("oracle");
 
-    // Oracle gates running -> auto falls back to Hetzner; explicit oracle denied
-    const oGates = { ...oracle, gates_running: true };
-    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oGates, hetznerSlots: [], oracleSlots: [], now })).toEqual({ allowed: false, reason: "GATES_RUNNING" });
-    expect(admitSlot({ requestedHost: "auto", kind: "vitest", hetzner, oracle: oGates, hetznerSlots: [], oracleSlots: [], now }).host).toBe("hetzner");
-
-    // Oracle supports 3 concurrent typecheck slots (3 worker dirs), max 2 vitest slots, and 3 total
+    // Oracle gates running WITH free cores and RAM -> admits 1 yielding builder slot; refuses 2nd concurrent slot
+    const oGatesFree = { ...oracle, gates_running: true, load1: 2.1 };
     const s1: SlotRow = { slot_id: "s1", host: "oracle", kind: "vitest", task_id: "a", worker_id: "w1", pid: null, acquired_at: now, heartbeat_at: now, expires_at: now + 60_000 };
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oGatesFree, hetznerSlots: [], oracleSlots: [], now })).toEqual({
+      allowed: true,
+      host: "oracle",
+      reason: "Oracle free beside gates (yields)",
+    });
+    expect(admitSlot({ requestedHost: "auto", kind: "vitest", hetzner, oracle: oGatesFree, hetznerSlots: [], oracleSlots: [], now }).host).toBe("oracle");
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oGatesFree, hetznerSlots: [], oracleSlots: [s1], now }).allowed).toBe(false);
+
+    // Oracle saturated by load, low RAM, or high CPU PSI -> refuses explicit oracle and auto falls back to Hetzner
+    const oBusy = { ...oracle, gates_running: true, load1: 3.4 };
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oBusy, hetznerSlots: [], oracleSlots: [], now }).allowed).toBe(false);
+    expect(admitSlot({ requestedHost: "auto", kind: "vitest", hetzner, oracle: oBusy, hetznerSlots: [], oracleSlots: [], now }).host).toBe("hetzner");
+    const oLowRam = { ...oracle, ram_avail_mb: 3_000 };
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oLowRam, hetznerSlots: [], oracleSlots: [], now }).allowed).toBe(false);
+    const oHighPsi = { ...oracle, psi_cpu_some: 35 };
+    expect(admitSlot({ requestedHost: "oracle", kind: "vitest", hetzner, oracle: oHighPsi, hetznerSlots: [], oracleSlots: [], now }).allowed).toBe(false);
+
+    // Oracle idle supports 3 concurrent typecheck slots (3 worker dirs), max 2 vitest slots, and 3 total
     const s2: SlotRow = { ...s1, slot_id: "s2", worker_id: "w2" };
     const t1: SlotRow = { ...s1, slot_id: "t1", kind: "typecheck", worker_id: "w3" };
     const t2: SlotRow = { ...t1, slot_id: "t2", worker_id: "w4" };

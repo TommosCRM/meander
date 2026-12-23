@@ -34,7 +34,10 @@ export const GOVERNOR_DEFAULTS = {
   perTaskCooldownMs: 5 * 60_000,
   // Hetzner & Oracle slot quotas
   hetznerSlots: { build: 1, typecheck: 2, vitest: 2, review: 1, gates: 2 } satisfies Record<SlotKind, number>,
-  oracleMaxLoad: 3.2, // 80% of 4 cores; Oracle's probe reads no CPU time, so its load stands for it (gates_running still strictly blocks collectors)
+  oracleMaxLoad: 3.2, // fallback cap on 4 cores; live admission scales by `cores - oracleMinFreeCores`
+  oracleMinFreeCores: 0.8, // admit builder checks while >= 0.8 cores are free (<= 80% on 4 cores)
+  oracleMinRamAvailMb: 4_096, // hard 4 GiB available RAM floor on Oracle
+  oracleBuilderSlotsWithGates: 1, // max concurrent builder check slots while gates are running (yield via nice -n 15)
   oracleSlots: { build: 0, typecheck: 3, vitest: 2, review: 0, gates: 3 } satisfies Record<SlotKind, number>,
 };
 
@@ -228,11 +231,21 @@ export function admitSlot(input: {
     if (input.now - o.ts > maxAge) return { ok: false, reason: "Oracle metrics stale" };
     if (input.kind === "build" || input.kind === "review") return { ok: false, reason: `${input.kind} stays on Hetzner` };
     if (input.kind !== "gates") {
-      if (o.gates_running) return { ok: false, reason: "GATES_RUNNING" };
-      if (o.load1 >= GOVERNOR_DEFAULTS.oracleMaxLoad) return { ok: false, reason: `HIGH_LOAD:${o.load1.toFixed(2)}` };
+      const cores = Math.max(1, o.cores || 4);
+      const maxLoad = Math.max(0.5, cores - GOVERNOR_DEFAULTS.oracleMinFreeCores);
+      if (o.load1 >= maxLoad) return { ok: false, reason: `HIGH_LOAD:${o.load1.toFixed(2)}/${cores}` };
+      if (o.ram_avail_mb < GOVERNOR_DEFAULTS.oracleMinRamAvailMb) {
+        return { ok: false, reason: `LOW_RAM:${(o.ram_avail_mb / 1024).toFixed(1)}GiB` };
+      }
+      if (o.psi_cpu_some !== null && o.psi_cpu_some >= GOVERNOR_DEFAULTS.psiCpuHigh) {
+        return { ok: false, reason: `CPU_PSI:${o.psi_cpu_some.toFixed(1)}` };
+      }
       const tcUsed = countKind(input.oracleSlots, "typecheck");
       const vtUsed = countKind(input.oracleSlots, "vitest");
       const used = tcUsed + vtUsed;
+      if (o.gates_running && used >= GOVERNOR_DEFAULTS.oracleBuilderSlotsWithGates) {
+        return { ok: false, reason: `Oracle busy with gates (${used}/${GOVERNOR_DEFAULTS.oracleBuilderSlotsWithGates})` };
+      }
       if (used >= 3) return { ok: false, reason: "Oracle collector slots busy (3/3)" };
       if (input.kind === "typecheck" && tcUsed >= GOVERNOR_DEFAULTS.oracleSlots.typecheck) {
         return { ok: false, reason: `Oracle typecheck slots busy (${tcUsed}/${GOVERNOR_DEFAULTS.oracleSlots.typecheck})` };
@@ -240,7 +253,7 @@ export function admitSlot(input: {
       if (input.kind === "vitest" && vtUsed >= GOVERNOR_DEFAULTS.oracleSlots.vitest) {
         return { ok: false, reason: `Oracle vitest slots busy (${vtUsed}/${GOVERNOR_DEFAULTS.oracleSlots.vitest})` };
       }
-      return { ok: true, reason: "Oracle free" };
+      return { ok: true, reason: o.gates_running ? "Oracle free beside gates (yields)" : "Oracle free" };
     }
     const gUsed = countKind(input.oracleSlots, "gates");
     if (gUsed >= GOVERNOR_DEFAULTS.oracleSlots.gates) return { ok: false, reason: `Oracle gates full (${gUsed}/3)` };
@@ -446,13 +459,19 @@ export async function probeOracleMetrics(opts: {
       { ok: true, cores, cpu_avg3_pct: pct, psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_avail_mb: ramAvailMb, swap_total_mb: swapTotalMb, swap_used_mb: swapUsedMb },
       opts.prevPressure ?? "ok",
     );
-    const verdict = gatesRunning
-      ? "гейты ревьюера (приоритет)"
-      : (l1 ?? 0) >= GOVERNOR_DEFAULTS.oracleMaxLoad
+    const maxLoad = Math.max(0.5, cores - GOVERNOR_DEFAULTS.oracleMinFreeCores);
+    const verdict =
+      (l1 ?? 0) >= maxLoad
         ? `высокая нагрузка (${(l1 ?? 0).toFixed(2)}/${cores})`
-        : opts.activeSlots.length > 0
-          ? `проверки сборщиков (${opts.activeSlots.length}/3)`
-          : "свободен для проверок";
+        : ramAvailMb < GOVERNOR_DEFAULTS.oracleMinRamAvailMb
+          ? `мало RAM (${(ramAvailMb / 1024).toFixed(1)} GiB)`
+          : gatesRunning
+            ? opts.activeSlots.length > 0
+              ? `гейты + сборщик (${opts.activeSlots.length}/${GOVERNOR_DEFAULTS.oracleBuilderSlotsWithGates})`
+              : `гейты (свободно ${(cores - (l1 ?? 0)).toFixed(1)} ядра)`
+            : opts.activeSlots.length > 0
+              ? `проверки сборщиков (${opts.activeSlots.length}/3)`
+              : "свободен для проверок";
     return {
       host: "oracle", ts: now, ok: true, error: null, cores, cpu_pct: pct, cpu_avg3_pct: pct,
       load1: Number((l1 ?? 0).toFixed(2)), load5: Number((l5 ?? 0).toFixed(2)),
