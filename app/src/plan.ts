@@ -19,8 +19,10 @@ export type AnOption = { label: string; description: string };
 export type FileQuestion = {
   id: string; at: string; task: string; header: string; question: string; situation: string[]; before?: string; was?: string; now?: string; options: AnOption[];
   state: "open" | "answered" | "withdrawn"; answer?: string; words?: string; answeredAt?: string; takenAt?: string; sig?: string;
+  /** It stands in the window at the desk too: its whole text is in `question`. */
+  desk?: boolean;
 };
-export type AskedQuestion = Pick<FileQuestion, "id" | "at" | "header" | "question" | "situation" | "before" | "was" | "now" | "options"> & { title: string };
+export type AskedQuestion = Pick<FileQuestion, "id" | "at" | "header" | "question" | "situation" | "before" | "was" | "now" | "options" | "desk"> & { title: string };
 export type AnsweredQuestion = { id: string; question: string; answer: string; words?: string; answeredAt: string };
 
 const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
@@ -183,4 +185,4 @@ export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
 export const theDeclineMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Отказ» у задачи «" + t.title + "» (" + t.id + "). Это решение: задачу не делать. Останови её сборщиков, закрой её открытые PR с причиной, запиши отказ в inbox и в заметку задачи.";
 export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";
 export const theQuestionMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + t.asks.join("; ") + ".";
-export const theAnswerMessage = (who: Who, q: FileQuestion, hour: string, command: string) => theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + q.question + "», задача " + q.task + ") в " + hour + " по Лондону. " + (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") + " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово.";
+export const theAnswerMessage = (who: Who, q: FileQuestion, line: string, hour: string, command: string) => theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + line + "», задача " + q.task + ") в " + hour + " по Лондону. " + (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") + " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово.";

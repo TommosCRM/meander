@@ -405,7 +405,7 @@ function drawQuestion() {
     h += q.situation.map((s) => `<p>${esc(s)}</p>`).join("");
     if (q.before) h += `<p class="dim">Ты решал раньше: ${esc(q.before.replace(/^ты решал раньше:\s*/i, ""))}</p>`;
     if (q.was && q.now) h += `<h3>Было</h3><p class="clause">${esc(q.was)}</p><h3>Стало</h3><p class="clause">${esc(q.now)}</p>`;
-    h += `<p class="ask">${esc(q.question)}</p><div role="radiogroup">${q.options.map((o, i) => option(String(i), o.label, o.description)).join("")}${option(OWN, "Свой ответ", "")}</div>`;
+    h += `<p class="${q.desk ? "whole" : "ask"}">${esc(q.question)}</p><div role="radiogroup">${q.options.map((o, i) => option(String(i), o.label, o.description)).join("")}${option(OWN, "Свой ответ", "")}</div>`;
     if (choice === OWN) h += '<textarea id="own" rows="3" maxlength="2000" placeholder="Напиши ответ" aria-label="Свой ответ"></textarea>';
     h += '<div class="send"><button class="act primary" data-act="answer" data-id="">Ответить</button></div></div>';
   }

@@ -68,6 +68,11 @@ it("a second device is told that the first answer stands, at the place of the qu
   expect(asking.innerHTML).toContain("Не записано: ответ уже дан в 14:52: «Да».");
 });
 
+it("a question of the window stands whole, in its own lines", () => {
+  look([q(9, { desk: true, situation: [], question: "Факт.\n\nБыло: <i>так</i>.\n\nБерём?" })]);
+  expect(asking.innerHTML).toContain('<p class="whole">Факт.\n\nБыло: &lt;i&gt;так&lt;/i&gt;.\n\nБерём?</p>');
+});
+
 it("«Отвечено» shows the hour in London and his words, as text", () => {
   look([], [{ id: "q-3", question: "Вопрос 3?", answer: "Свой ответ", words: "Сам <решу>", answeredAt: "2026-07-23T14:52:00.000Z" }]);
   expect(root.innerHTML).toContain("Отвечено (1)");

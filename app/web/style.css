@@ -206,6 +206,7 @@ p { margin: 4px 0; }
 .question .card-head { gap: 10px; }
 .question .next { white-space: nowrap; }
 .question .ask { font-weight: 600; margin: 12px 0 8px; }
+.question .whole { white-space: pre-wrap; margin-bottom: 12px; }
 .question .clause { white-space: pre-wrap; padding-left: 10px; border-left: 2px solid var(--line); }
 .option {
   font: inherit;
