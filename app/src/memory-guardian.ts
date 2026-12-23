@@ -10,7 +10,7 @@
  *      - DISK LOW (6h cooldown + RECOVERED): disk free < 10 GiB.
  *   2. Runaway process watchdog (uid == current user only; never touches root/Docker, actions-runner, or box locks):
  *      - `next dev` / `next-server`: RSS+Swap > 6144 MB OR uptime > 60 min.
- *      - `vitest run`: uptime > 45 min.
+ *      - `vitest run`: worked > 45 min. The minutes in which Meander had frozen it do not count, and a frozen run is never stopped for time.
  *      - Stops process group (SIGTERM -> async 10s wait -> SIGKILL), logs to SQLite events + ~/.the-memory-watch.log.
  */
 import { appendFileSync, existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
@@ -228,13 +228,39 @@ export type ProcRow = {
   cmd: string;
   cwd: string;
   locked: boolean;
+  /** Its cgroup is frozen now: Meander paused it for the cores. */
+  frozen?: boolean;
 };
+
+/** How long each run (by its pid) worked: the time since the watchdog first saw it, without the time it stood frozen. */
+export type RunsBook = { at: number; runs: Record<string, { startMs: number; workedMs: number; frozen: boolean }> };
+
+/**
+ * The book after one more look. The time between two looks is counted by how the run stood at the first of them. A run is
+ * frozen with its process group, because a stop reaches the whole group. A run seen for the first time starts from nothing. Pure.
+ */
+export function theRunsWorked(book: RunsBook | undefined, rows: ProcRow[], now: number): RunsBook {
+  const frozenGroups = new Set(rows.filter((r) => r.frozen).map((r) => r.pgid));
+  const runs: RunsBook["runs"] = {};
+  for (const r of rows) {
+    if (!VITEST_RE.test(r.cmd)) continue;
+    const was = book?.runs[r.pid];
+    // The start is computed from the clock of the boot, which can move by a second: another start is another process.
+    const same = was && Math.abs(was.startMs - r.startMs) < 5_000 ? was : null;
+    runs[r.pid] = {
+      startMs: r.startMs,
+      workedMs: same ? same.workedMs + (same.frozen ? 0 : Math.max(0, now - book!.at)) : 0,
+      frozen: frozenGroups.has(r.pgid),
+    };
+  }
+  return { at: now, runs };
+}
 
 const DEV_RE = /(^|\/)next-server\b|next(\/dist\/bin\/next)? dev\b/;
 const VITEST_RE = /vitest(\.mjs)? run\b/;
 
 /** Pure filter deciding which runaway processes should be stopped. */
-export function findRunawayProcesses(rows: ProcRow[], nowMs: number, selfPid = -1): Array<{ row: ProcRow; why: string }> {
+export function findRunawayProcesses(rows: ProcRow[], nowMs: number, selfPid = -1, book?: RunsBook): Array<{ row: ProcRow; why: string }> {
   const out: Array<{ row: ProcRow; why: string }> = [];
   for (const r of rows) {
     if (r.pid === selfPid) continue;
@@ -247,8 +273,12 @@ export function findRunawayProcesses(rows: ProcRow[], nowMs: number, selfPid = -
       } else if (ageMin > GUARDIAN_DEFAULTS.devMaxMin) {
         out.push({ row: r, why: `dev server running ${Math.round(ageMin)} min (> ${GUARDIAN_DEFAULTS.devMaxMin} min)` });
       }
-    } else if (VITEST_RE.test(r.cmd) && ageMin > GUARDIAN_DEFAULTS.vitestMaxMin) {
-      out.push({ row: r, why: `vitest run running ${Math.round(ageMin)} min (> ${GUARDIAN_DEFAULTS.vitestMaxMin} min)` });
+    } else if (VITEST_RE.test(r.cmd)) {
+      const run = book?.runs[r.pid];
+      const workedMin = run ? run.workedMs / 60_000 : ageMin;
+      if (!run?.frozen && workedMin > GUARDIAN_DEFAULTS.vitestMaxMin) {
+        out.push({ row: r, why: `vitest run worked ${Math.round(workedMin)} min of ${Math.round(ageMin)} (> ${GUARDIAN_DEFAULTS.vitestMaxMin} min)` });
+      }
     }
   }
   return out;
@@ -286,6 +316,11 @@ export function scanUserProcesses(): ProcRow[] {
         const fds = readdirSync(`${dir}/fd`).map((f) => { try { return readlinkSync(`${dir}/fd/${f}`); } catch { return ""; } });
         locked = holdsABoxLock(fds);
       } catch {}
+      let frozen = false;
+      try {
+        const cgroup = /^0::(.+)$/m.exec(readFileSync(`${dir}/cgroup`, "utf8"))?.[1];
+        frozen = /^frozen 1$/m.test(readFileSync(`/sys/fs/cgroup${cgroup}/cgroup.events`, "utf8"));
+      } catch {}
       rows.push({
         pid: Number(p),
         pgid,
@@ -294,6 +329,7 @@ export function scanUserProcesses(): ProcRow[] {
         cmd,
         cwd,
         locked,
+        frozen,
       });
     } catch {}
   }

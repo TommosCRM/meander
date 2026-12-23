@@ -25,7 +25,7 @@ import {
 } from "./governor";
 import {
   evaluateHostAlerts, findRunawayProcesses, readOomKillCount, scanUserProcesses,
-  sendTelegramAlert, stopProcessGroup, type GuardianState,
+  sendTelegramAlert, stopProcessGroup, theRunsWorked, type GuardianState, type RunsBook,
 } from "./memory-guardian";
 import type { APush } from "./push-rule";
 import { theTurn } from "../../daemon/the-turn.mjs";
@@ -594,6 +594,13 @@ try {
   const saved = app.db.getMeta(GUARDIAN_META_KEY);
   if (saved) guardianState = JSON.parse(saved) as GuardianState;
 } catch {}
+// How long each vitest run worked without its frozen time: kept over a restart of the service.
+const RUNS_META_KEY = "memory_guardian_runs";
+let runsBook: RunsBook | undefined;
+try {
+  const saved = app.db.getMeta(RUNS_META_KEY);
+  if (saved) runsBook = JSON.parse(saved) as RunsBook;
+} catch {}
 let watchdogBusy = false;
 async function memoryGuardianLoop() {
   const now = Date.now();
@@ -622,7 +629,11 @@ async function memoryGuardianLoop() {
   if (watchdogBusy) return;
   watchdogBusy = true;
   try {
-    const hits = findRunawayProcesses(scanUserProcesses(), now, process.pid);
+    const rows = scanUserProcesses();
+    const hadRuns = Object.keys(runsBook?.runs ?? {}).length > 0;
+    runsBook = theRunsWorked(runsBook, rows, now);
+    if (hadRuns || Object.keys(runsBook.runs).length) app.db.setMeta(RUNS_META_KEY, JSON.stringify(runsBook));
+    const hits = findRunawayProcesses(rows, now, process.pid, runsBook);
     for (const { row, why } of hits) {
       const line = await stopProcessGroup(row, why, DRY_GOVERNOR);
       app.emitEvent({ kind: DRY_GOVERNOR ? "memory_watchdog_dry" : "memory_watchdog_kill", host: "hetzner", actor: "memory-guardian", summary: line, data: { pid: row.pid, mb: row.mb, cwd: row.cwd } });

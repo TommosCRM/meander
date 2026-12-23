@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { HostMetricRow } from "../src/db";
-import { evaluateHostAlerts, findRunawayProcesses, parseOomKillCount, type ProcRow } from "../src/memory-guardian";
+import { evaluateHostAlerts, findRunawayProcesses, parseOomKillCount, theRunsWorked, type ProcRow, type RunsBook } from "../src/memory-guardian";
 
 const host = (over: Partial<HostMetricRow> = {}): HostMetricRow => ({
   host: "hetzner",
@@ -125,5 +125,28 @@ describe("Memory Guardian — Runaway Process Watchdog", () => {
     ];
     const hits = findRunawayProcesses(rows, now, 7);
     expect(hits.map((h) => h.row.pid)).toEqual([1, 2, 3]);
+  });
+
+  test("the 45 minutes of a vitest run count no minute in which Meander had frozen it", () => {
+    const MIN = 60_000;
+    const run = (over: Partial<ProcRow>): ProcRow => ({
+      pid: 10, pgid: 10, startMs: 0, mb: 500, cmd: "node vitest.mjs run a.test.ts", cwd: "/home/claude/projects/wt-a", locked: false, frozen: false, ...over,
+    });
+    let book: RunsBook | undefined;
+    const stoppedAt = (min: number, rows: ProcRow[]) => {
+      book = JSON.parse(JSON.stringify(theRunsWorked(book, rows, min * MIN))) as RunsBook; // as the service keeps it over a restart
+      return findRunawayProcesses(rows, min * MIN, -1, book).map((h) => `${h.row.pid}: ${h.why}`);
+    };
+    // 23 Dec: frozen at the 1st minute, stopped at the 46th. Pid 11 is the shell of the same group: a stop of it stops the run.
+    const both = (frozen: boolean) => [run({ frozen }), run({ pid: 11, cmd: "bash -c vitest run a.test.ts" })];
+    expect(stoppedAt(0, both(false))).toEqual([]);
+    expect(stoppedAt(1, both(true))).toEqual([]);
+    expect(stoppedAt(46, both(true))).toEqual([]);
+    expect(stoppedAt(200, both(true))).toEqual([]);  // frozen: never stopped for time
+    expect(stoppedAt(201, both(false))).toEqual([]); // thawed: it worked 1 minute
+    expect(stoppedAt(245, both(false))).toEqual([]); // 45 minutes of work
+    expect(stoppedAt(246, both(false))).toEqual([10, 11].map((pid) => `${pid}: vitest run worked 46 min of 246 (> 45 min)`));
+    // Another process that got the same pid starts from nothing.
+    expect(stoppedAt(247, [run({ startMs: 247 * MIN })])).toEqual([]);
   });
 });
