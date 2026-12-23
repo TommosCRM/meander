@@ -135,7 +135,7 @@ export function proveSteps({ own, by, ctx, sticky, at, status, workers, judged =
     if (!p || done) return { label: s.label + said, ...base, runs: !done && !s.pr && s.by === 'front' && at.has('фронт') }
     const act = !p.draft && ((s.is === 'check' && p.check?.status === 'IN_PROGRESS') || (s.is === 'review' && p.review?.status === 'IN_PROGRESS') || (s.is === 'live' && (p.merged || p.check?.status === 'IN_PROGRESS' || p.review?.status === 'IN_PROGRESS')))
     const failed = !p.draft && (((s.is === 'check' || s.is === 'live') && p.check?.conclusion === 'FAILURE') || ((s.is === 'review' || s.is === 'live') && p.review?.conclusion === 'FAILURE'))
-    return { label: s.label + (failed ? (at.has('сборщик') ? ': красные, чинится' : ': красные') : '') + said, ...base, runs: act || (failed && at.has('сборщик')), red: failed }
+    return { label: s.label + (failed ? (at.has('сборщик') ? ': красные, чинится' : ': красные') : '') + said, ...base, runs: failed ? at.has('сборщик') : act, red: failed }
   })
   // A builder's own step: the first undone one runs while a builder writes (a folder of the task's trees, seen by its processes).
   if (at.has('сборщик') && !steps.some(s => s.red)) { const b = steps.find(s => s.by === 'builder' && !s.done && !s.aside); if (b) { b.runs = true; b.waits = false } }

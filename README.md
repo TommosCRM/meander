@@ -43,7 +43,7 @@ A step in `tasks.json` carries at most one condition; `plan-live.mjs` reads the 
 
 | step | done when |
 |---|---|
-| `{"label": "…", "pr": 12, "is": "check"\|"review"\|"open"}` | the check or review passed (or the PR merged) |
+| `{"label": "…", "pr": 12, "is": "check"\|"review"\|"open"}` | the tests (CI v2's verdict) or the review (`review` and `semantic-review` both) passed (or the PR merged) |
 | `{"pr": 12, "is": "merged"}` | the PR is merged |
 | `{"pr": 12, "is": "live"}` | merged AND its merge commit is an ancestor of the commit `versionUrl` serves (GitHub compare) |
 | `{"migration": "20261215090000"}` | a row in `supabase_migrations.schema_migrations` (one read by `sqlRead` for all) |
@@ -75,7 +75,7 @@ Four things are never written by hand; `plan-live.mjs` reads them from GitHub, t
 | What | How |
 |---|---|
 | The PRs of a task | an open PR of the repo whose body has a line `Task: <id>` (or whose title or body names exactly one task id, or whose branch is the last part of a path in a task's `trees`) joins that task; the join is kept in `stateDir/joined.json`. It adds its gates and its deploy as steps (`#N: тесты`, `#N: смысловая проверка`, `#N на бою`) unless a step already names it. |
-| «Ждёт» | for a running task, the first unproven step decides: a pr step «Ждёт: гейты по #N (проверка: …, ревью: …)», a migration «Ждёт: миграция <v>», a mail «Ждёт: письмо от …», `by: yuri` «Ждёт: Юрий (…)», `by: front` «Фронт: …». A worker's step with nobody at it waits for the gates while an open PR of the task is in check (any of `check`, `review`, `semantic-review`, the CI's shards and its verdict waits or runs) or in the merge queue; «Никто не работает» stands only with none. It stands after that step's label and in `line`; a hand-written `left` is never read. |
+| «Ждёт» | for a running task, the first unproven step decides: a pr step from its gates: «Идут тесты #N: прошли 2 из 3», «Идёт ревью #N», «Ждёт: починка #N» (a shard, the verdict or either review refused), «Ждёт: слияние #N», else «Ждёт: гейты по #N (проверка: …, ревью: …)» (`busy.mjs` gatesOf reads them for every reader: the tests are CI v2 alone; the old gates' run `check` holds no merge and is not read), a migration «Ждёт: миграция <v>», a mail «Ждёт: письмо от …», `by: yuri` «Ждёт: Юрий (…)», `by: front` «Фронт: …». A worker's step with nobody at it waits for the gates while an open PR of the task is in check (a shard of CI v2, its verdict, `review` or `semantic-review` waits or runs) or in the merge queue; «Никто не работает» stands only with none. It stands after that step's label and in `line`; a hand-written `left` is never read. |
 | A builder works | a Claude Code Agent run whose brief, or the last message of its own session, has a line `task: <id>` (23 Dec 2026: a builder resumed for another task was counted under its first one; it works the new one since the hour of the first message about it; a file, a tool's result and a letter of another agent never count) and whose transcript (`~/.claude/projects/<repo dir>/*/subagents/*.jsonl`, or a task output) was written in the last 3 minutes, or up to 30 while a tool call of it runs: «Сборщик работает с HH:MM»; a transcript in the front's folder (`…-front`) is the front's builder: «Фронт работает с HH:MM». The first line, the last 8 KB, the mtime and the bytes written since the last look are read (`stateDir/said.json` keeps where it stopped; `agentsDir` in the config overrides the folder). |
 | Done | a task whose every step is proven gets `status: "done"` and `doneAt` from the daemon: it is the one writer of that field. |
 | The nags | `nag` is false while the task works or its line is «Ждёт: …» or «Сборщик работает»; the push «Стоит 4 ч» reads it. |
@@ -181,7 +181,7 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   when the record holds it **busy** (`daemon/busy.mjs`; never written by hand). Busy is a serial step of the task in work:
   - a live builder of the task (its transcript, as «A builder works» above; a builder whose session recorded it stopped — a
     `completed`, `killed` or `failed` notification of its task-id in `<session>.jsonl` — is no builder from that moment);
-  - an open PR of the task whose gates (check, review) are queued or running;
+  - an open PR of the task whose gates (its tests, its reviews) are queued or running;
   - an open PR of the task in GitHub's merge queue, in any state (queued, awaiting checks, mergeable): it waits for the queue,
     not for a person; the reason names its place («PR #N in the merge queue (position P, queued)»);
   - a deploy run of its merged PR that has not completed;

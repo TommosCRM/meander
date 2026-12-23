@@ -20,7 +20,7 @@ if (a[0] === "api" && a[1] === "graphql") {
   const repo = {}, errors = [];
   for (const m of q.matchAll(/p([0-9]+):pullRequest\\(number:([0-9]+)\\)/g)) {
     if (missing.includes(m[2])) { repo["p" + m[1]] = null; errors.push({ type: "NOT_FOUND", path: ["repository", "p" + m[1]], message: "Could not resolve to a PullRequest with the number of " + m[2] + "." }); continue; }
-    const runs = [{ name: "check", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }];
+    const runs = [{ name: "CI v2 required verdict", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "semantic-review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }];
     const open = (process.env.FAKE_GH_OPEN || "").split(",").includes(m[2]);
     repo["p" + m[1]] = { number: +m[2], state: open ? "OPEN" : "MERGED", isDraft: false, mergedAt: open ? null : "2026-12-16T10:05:00Z", baseRefName: "main", mergeCommit: { oid: "m" + m[2] }, commits: { nodes: [{ commit: { checkSuites: { nodes: [{ checkRuns: { nodes: runs } }] } } }] } };
   }
