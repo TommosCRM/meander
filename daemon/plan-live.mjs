@@ -4,9 +4,9 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSy
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
-import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, holdsNag, mayClose, markDone, agentTasksOf, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
+import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, holdsNag, mayClose, markDone, agentTasksOf, saidSince, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf, withFolders } from './the-pause.mjs'
-import { busyReasons, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
+import { busyReasons, gatesOf, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
 // The settings of this box: ~/.config/meander/config.json (or MEANDER_CONFIG), as meander.config.example.json shows.
 const C = JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? joinPath(homedir(), '.config/meander/config.json'), 'utf8'))
@@ -19,7 +19,7 @@ const run = (cmd, args) => new Promise(ok => execFile(cmd, args, { timeout: 2000
 let tasks = withFolders(JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')), C.repoDir)
 let approved = [], paused = []
 try { const y = JSON.parse(readFileSync(DIR + '/' + C.approvalsFile, 'utf8')); approved = y.approved ?? []; paused = y.paused ?? [] } catch {}
-// A builder is a Claude Code Agent run whose first prompt line is «task: <id>»: a transcript (or a task output) written in the last 3 minutes. Only the first line and the mtime are read.
+// A builder is a Claude Code Agent run whose brief, or the last message of its session, says «task: <id>» (record.mjs worksNow): a transcript (or a task output) written in the last 3 minutes. Its first line, its last bytes and what is new since the last look are read.
 const headsFile = joinPath(STATE, 'heads2.json')
 const listDir = d => { try { return readdirSync(d) } catch { return [] } }
 // The lead's, the front's (front/) and the worktrees' sessions each have their own folder of transcripts.
@@ -29,13 +29,34 @@ const transcripts = () => [...projectDirs.flatMap(d => listDir(d).map(s => joinP
   ...listDir(T.replace(/[^/]+\/tasks\/$/, '')).map(s => joinPath(T.replace(/[^/]+\/tasks\/$/, ''), s, 'tasks')).flatMap(td => listDir(td).filter(f => f.endsWith('.output')).map(f => joinPath(td, f)))]
 const headOf = p => { const fd = openSync(p, 'r'); try { const b = Buffer.alloc(65536); const n = readSync(fd, b, 0, b.length, 0); return briefLineOf(b.toString('utf8', 0, n)) } finally { closeSync(fd) } }
 const tailOf = p => { const fd = openSync(p, 'r'); try { const n = Math.min(8192, statSync(p).size), b = Buffer.alloc(n); readSync(fd, b, 0, n, statSync(p).size - n); return b.toString('utf8') } finally { closeSync(fd) } }
+// What its session told each builder, kept in said.json: a look reads only the bytes written since the last one. A transcript not read
+// yet is read whole once; for the closed tasks at most 200 MB in one run, and until then its brief stands.
+const saidFile = joinPath(STATE, 'said.json'), saidAll = readJson(saidFile, {}), saidDone = new Map(), reals = new Map()
+let saidLeft = 200e6, saidChanged = false
+const realOf = p => { if (!reals.has(p)) { let r = p; try { r = realpathSync(p) } catch {} reals.set(p, r) } return reals.get(p) }
+const saidOf = (p, whole) => {
+  const f = realOf(p)
+  if (!/\/subagents\/[^/]+\.jsonl$/.test(f)) return []
+  if (saidDone.has(f)) return saidDone.get(f)
+  const was = saidAll[f] ?? null
+  try {
+    const size = statSync(f).size, news = size - (was && was.to <= size ? was.to : 0)
+    if (!whole && news > saidLeft) return was?.said ?? []
+    if (!whole) saidLeft -= news
+    const fd = openSync(f, 'r')
+    try { saidAll[f] = saidSince((from, n) => { const b = Buffer.alloc(n); return b.subarray(0, readSync(fd, b, 0, n, from)) }, size, was, l => briefPathsOf(l, C.repoDir ?? '')) } finally { closeSync(fd) }
+    saidChanged ||= saidAll[f].to !== was?.to
+    saidDone.set(f, saidAll[f].said)
+    return saidAll[f].said
+  } catch { return was?.said ?? [] }
+}
 // A task the plan closed (doneAt) is a candidate to be reopened by the record for 72 h; a closed task is not otherwise read.
 const cand = tasks.filter(t => approved.includes(t.id) && t.status === 'done' && Date.now() - Date.parse(t.doneAt ?? '') < 72 * 3600e3)
 const pre = tasks.filter(t => approved.includes(t.id) && (t.status !== 'done' || cand.includes(t))), preIds = pre.map(t => t.id)
 // A PR joins its task by itself (a «Task: <id>» line, the id in the title or body, a branch in the task's trees); a join is kept in joined.json, so a merged PR stays with its task.
 const joinedFile = joinPath(STATE, 'joined.json')
 const joined = readJson(joinedFile, {})
-const FIELDS = 'number state isDraft mergedAt baseRefName mergeQueueEntry{state position} mergeCommit{oid} commits(last:1){nodes{commit{committedDate messageHeadline checkSuites(first:30){nodes{checkRuns(first:20){nodes{name status conclusion startedAt}}}}}}}'
+const FIELDS = 'number state isDraft mergedAt baseRefName mergeQueueEntry{state position} mergeCommit{oid} commits(last:1){nodes{commit{committedDate messageHeadline checkSuites(first:30){nodes{status checkRuns(first:20){nodes{name status conclusion startedAt}}}}}}}'
 // Every PR a task names (its prs, the PRs joined to it, the PR of each step) is checked at the edge: only a number of this repo reaches the query, so one wrong entry never breaks the read of the others.
 const refsOf = t => [...(t.prs ?? []), ...(joined[t.id] ?? []), ...(t.steps ?? []).map(s => s.pr).filter(x => x != null)]
 const numsOf = ts => [...new Set(ts.flatMap(refsOf).map(x => prRef(x, C.repo).n).filter(Boolean))]
@@ -58,7 +79,7 @@ if (cand.length) {
   const since = Math.min(...cand.map(t => Date.parse(t.doneAt)))
   const heads = readJson(headsFile, {}); let headsChanged = false
   const cachedHead = p => { if (!(p in heads)) { let first = headOf(p), ids = agentTasksOf(first), ts = null; try { ts = JSON.parse(first).timestamp ?? null } catch {} heads[p] = { ids, ts }; headsChanged = true } const h = heads[p]; return JSON.stringify({ timestamp: h.ts, message: { content: h.ids.length ? 'task: ' + h.ids.join(', ') : '' } }) }
-  const agents = agentsSince({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: cachedHead }, since, cand.map(t => t.id))
+  const agents = agentsSince({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: cachedHead, said: p => saidOf(p, false) }, since, cand.map(t => t.id), tasks.map(t => t.id))
   try { if (headsChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(headsFile, JSON.stringify(heads)) } } catch {}
   for (const t of cand) { const why = reopenWhy(t, { agents, prs: recent }); if (why) reopened.push({ id: t.id, line: reopenLine(why) }) }
 }
@@ -86,7 +107,12 @@ const stoppedAt = p => {
   const tail = parentTails.get(parent)
   return tail ? stoppedAtOf(tail, id) : null
 }
-const workersSeenNow = scanWorkers({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf, tail: tailOf, stoppedAt }, Date.now(), live.map(t => t.id), { kindOf, briefOf: f => briefPathsOf(f, C.repoDir ?? '') })
+const workersSeenNow = scanWorkers({ list: transcripts, mtime: p => statSync(p).mtimeMs, head: headOf, tail: tailOf, stoppedAt, said: p => saidOf(p, true) }, Date.now(), live.map(t => t.id), { kindOf, briefOf: f => briefPathsOf(f, C.repoDir ?? ''), known: tasks.map(t => t.id) })
+// A transcript silent for 72 h is no candidate any more: its line goes.
+try {
+  for (const f of Object.keys(saidAll)) if (!saidDone.has(f)) { let m = 0; try { m = statSync(f).mtimeMs } catch {} if (Date.now() - m > 72 * 3600e3) { delete saidAll[f]; saidChanged = true } }
+  if (saidChanged) { mkdirSync(STATE, { recursive: true }); writeFileSync(saidFile + '.tmp', JSON.stringify(saidAll)); renameSync(saidFile + '.tmp', saidFile) }
+} catch {}
 const builders = new Map([...workersSeenNow].map(([id, o]) => [id, o.from]))
 const frontBuilders = new Map([...workersSeenNow].filter(([, o]) => o.kinds.has('front')).map(([id, o]) => [id, o.from]))
 let joinedChanged = false
@@ -102,18 +128,12 @@ const deploys = dep ? JSON.parse(dep) : []
 const of = n => {
   const p = data[n]
   if (!p) return null
-  const runs = (p.commits?.nodes?.[0]?.commit?.checkSuites?.nodes ?? []).flatMap(s => s.checkRuns?.nodes ?? [])
-  // GitHub keeps no order of runs by itself: the newest of a name is the one that stands.
-  const last = name => runs.filter(r => r.name === name).sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null
-  const CI_V2_NAMES = new Set(['CI v2 required verdict', 'gate-trigger', 'CI shard 1/3', 'CI shard 2/3', 'CI shard 3/3', 'Production Next.js build (merge_group / ci-v2-build)', 'Real Postgres 17 migration proof (UP -> PROOF -> DOWN -> UP)', 'Postgres 17 connectivity check'])
-  const ciV2Runs = runs.filter(r => CI_V2_NAMES.has(r.name) || /^CI shard \d+\/\d+$/.test(r.name ?? ''))
-  const ciV2Active = ciV2Runs.find(r => r.status === 'QUEUED' || r.status === 'IN_PROGRESS') ?? null
-  const ciV2 = ciV2Active ?? last('CI v2 required verdict')
+  const gates = gatesOf(p.commits?.nodes?.[0]?.commit?.checkSuites?.nodes)
   const isLive = !!p.mergedAt && deploys.some(d => d.conclusion === 'success' && Date.parse(d.createdAt) >= Date.parse(p.mergedAt) - 5000)
   // A merge of main into the branch (GitHub's «Update branch») is no work of a builder: it proves no delivery.
   const head = p.commits?.nodes?.[0]?.commit
   const lastAt = /^Merge (branch|remote-tracking branch|pull request)\b/.test(head?.messageHeadline ?? '') ? NaN : Date.parse(head?.committedDate ?? '')
-  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, inQueue: !!p.mergeQueueEntry, mergeQueueState: p.mergeQueueEntry?.state ?? null, mergeQueuePosition: p.mergeQueueEntry?.position ?? null, check: last('check'), review: last('review'), ciV2, semanticReview: last('semantic-review') }
+  return { n, lastAt: Number.isFinite(lastAt) ? lastAt : null, mergeOid: p.mergeCommit?.oid ?? null, state: p.state, draft: p.isDraft, base: p.baseRefName, merged: p.state === 'MERGED', mergedAt: p.mergedAt, live: isLive, inQueue: !!p.mergeQueueEntry, mergeQueueState: p.mergeQueueEntry?.state ?? null, mergeQueuePosition: p.mergeQueueEntry?.position ?? null, ...gates }
 }
 // The folders where a process of ours runs now: a builder is silent in its transcript while its types or tests run.
 // The command lines of this box, for the merge jobs the lead armed (busy.mjs armedJob).
