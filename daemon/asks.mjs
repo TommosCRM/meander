@@ -9,6 +9,12 @@ export const askText = a => typeof a === 'string' ? a : typeof a?.text === 'stri
 export const askDone = a => !!(a && typeof a === 'object' && a.doneAt)
 /** The asks still waiting for him. */
 export const openAsks = asks => (Array.isArray(asks) ? asks : []).filter(a => askText(a).trim() && !askDone(a))
+// Yura, 23 Dec 2026, 17:32: his press at a task whose only ask began «Тойто: …» ordered the lead to open a question that did not exist.
+// An ask that begins with the name of another waits for that one; every other ask is his. Toyto is Тойто in Latin letters.
+const ANOTHER = /^(?:Тойто|Toyto|Фронт|Wintermute|ревьюер|лид|сборщик)(?![\p{L}\p{N}])/iu
+export const isHisAsk = a => !ANOTHER.test(askText(a).trim())
+/** Whom another's ask waits for, in words: «Тойто: две правки» is «Ждёт: Тойто — две правки». */
+export const whomAnAskWaitsFor = a => 'Ждёт: ' + askText(a).trim().replace(/^([^\s:]+(?: \([^)]*\))?):\s*/, '$1 — ')
 export const askProof = a => (a && typeof a === 'object' && a.proof && typeof a.proof === 'object') ? a.proof : null
 /** The key of an ask in the throttle file. */
 export const askKey = (t, a) => t.id + '|' + askText(a)

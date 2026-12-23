@@ -168,6 +168,9 @@ test("with no fresh hand line the line is computed from the builder, the open PR
   const go = (o: any) => waitLine({ own, steps: [{ done: false }], by: new Map(), status: "running", fresh: false, open: [], asks: [], builder: null, ...o });
   expect(go({}).line).toBe(null);
   expect(go({ asks: ["Какой цвет?"] }).line).toBe("Ждёт: Юрий (Какой цвет?)");
+  // 23 Dec 2026: an ask that begins with another's name waits for that one, not for him.
+  expect(go({ asks: ["Тойто: две правки цены"] }).line).toBe("Ждёт: Тойто — две правки цены");
+  expect(go({ asks: ["Тойто: две правки цены", "Какой цвет?"] }).line).toBe("Ждёт: Юрий (Какой цвет?)");
   expect(go({ asks: ["q"], open: [p] }).line).toBe("Ждёт: гейты по #9 (проверка: прошла, ревью: идёт)");
   expect(go({ open: [{ ...p, review: { status: "COMPLETED", conclusion: "SUCCESS" } }] }).line).toBe("Ждёт: слияние #9");
   expect(go({ open: [p], builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");

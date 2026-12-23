@@ -1,5 +1,5 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
-import { barOf, canDecline, sectionsOf, whatItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
+import { barOf, canDecline, hisAsks, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -270,13 +270,15 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
   const cellOf = (x: Step) => (x.done ? "█" : x.runs ? (beat % 2 ? "▓" : "▒") : x.red ? "█" : x.waits ? "…" : "░");
   const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
 
+  const asksHim = waitsForHim(t, v.questions);
+  // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
+  const waitsFor = t.status !== "done" && (held.has(t.id) || (t.status === "blocked" && !asksHim)) ? whomItWaitsFor(t) : "";
   const st = mine ? stateOf() : null;
   const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
-  let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${t.asks.length ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
+  let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${asksHim ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
 
+  if (waitsFor) h += `<p class="dim">${esc(waitsFor)}</p>`;
   if (held.has(t.id)) {
-    const waits = whatItWaitsFor(t);
-    if (waits) h += `<p class="dim">${esc(waits)}</p>`;
     h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
   }
   const barSteps = t.plan ? steps.filter((x) => t.plan!.labels.includes(x.label)) : steps;
@@ -284,7 +286,8 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
   if (chosen === t.id) {
     h += '<div class="body">';
     if (t.note) h += `<p>${esc(t.note)}</p>`;
-    for (const a of t.asks) h += `<p class="red">? ${esc(a)}</p>`;
+    for (const a of hisAsks(t)) h += `<p class="red">? ${esc(a)}</p>`;
+    for (const a of othersAsks(t)) if (a !== waitsFor) h += `<p class="yellow">… ${esc(a)}</p>`;
     for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
     if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;
     if (t.status !== "done" && told === t.id) h += (t.explain || "Пояснения ещё нет.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
@@ -298,11 +301,11 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
     if (t.status !== "done" && held.has(t.id)) {
       if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
       if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
+      if (asksHim) b.push(button("Задать вопрос", "ask", t.id));
     } else if (t.status !== "done") {
       if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
       if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (t.asks.length) b.push(button("Задать вопрос", "ask", t.id));
+      if (asksHim) b.push(button("Задать вопрос", "ask", t.id));
       if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
       if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
       if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));

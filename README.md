@@ -65,6 +65,7 @@ done (`stateDir/proven.json`). Reads are kept 20 s (`stateDir/cache.json`).
 - The daemon closes only a task that is `running`, not on Hold, with every step proven, no builder, no write seen in its folders, no gate run, no open PR and no open ask. Nothing else writes `done` (`check/plan-on-merge.js` writes only «#N на бою»).
 - A run of a task begins when the daemon first sees it `running` (`stateDir/runs.json`) and ends when it is done: a PR joined to it that merged before its run began proves nothing in it and is not shown; a task that never ran has no run.
 - A task that does not work now (on Hold, `blocked`, `new`) is not judged: a step marked done by hand is drawn done, with no «рукой»; on a running task it stays a claim.
+- An ask that begins with the name of another (Тойто or Toyto, Фронт, Wintermute, ревьюер, лид, сборщик) waits for that one; every other ask is the owner's (`isHisAsk` of `daemon/asks.mjs`). «Задать вопрос» stands on the phone and in the pane only when an open question of the task is in `questions.json` or an ask is the owner's; a blocked task with neither says whom it waits for, with no button (23 Dec 2026: a press at «Тойто: …» ordered the lead to open a question that did not exist).
 - The line of a task is computed: the first unproven step; else a builder seen, the gates of an open PR, the `asks`. A hand-written `left` line (and a `by: front` step) is read only for 2 h after `leftAt` (else `textAt`); older, it stays in the file and is not shown.
 
 ## The plan is read from the record (daemon/record.mjs)
@@ -202,6 +203,10 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - A task of the order stands at its place whatever its `status` word is, but `done` (22 Dec 2026: the chat was still `new`, and its
   review stood frozen 18 minutes as «no task»). The first `running` task and each one above it are never frozen.
 - A process frozen as «no task» goes to its task when the task is known: thawed when that task runs, frozen with it when it stands.
+- A process that holds a lock the whole box waits on is never frozen, nor is its task: the full gate's, the review's mirror, and
+  the turn of the walks of the screens (`the-walk-of-the-screens.lock`). A child `flock` of the walk holds that turn, so the guard
+  looks for the `flock` and spares the walk that started it, what the walk started (its browser) and what it runs under (23 Dec
+  2026: a frozen walk kept the turn, and every other walk waited 20 minutes and failed).
 - The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
   flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above

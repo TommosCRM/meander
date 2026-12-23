@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Act, Live, LiveTask, Oracle, Plan, Step, Task, Cores } from '../types'
+import type { Act, Live, LiveTask, OpenQuestion, Oracle, Plan, Step, Task, Cores } from '../types'
 
 const PANE = 'the-plan'
 const TITLE = 'План Tommos'
@@ -13,11 +13,12 @@ const APPROVALS_FILE = 'approvals.json'
 // Two files, one writer each: the lead writes tasks.json; only a press of the person here writes the file of approvals (and the lead, when an answer to a question said so).
 const TASKS = DIR + '/tasks.json'
 const APPROVALS = DIR + '/' + APPROVALS_FILE
+const QUESTIONS = DIR + '/questions.json'
 // The owner's rule: a task starts when more than half of the cores are free, and stands when more than 80% are busy. The lead says which run (status).
 // The live facts are read each ten seconds; older than a minute, the pane says so.
 const STALE_MS = 60000
 
-const plan = atom({ plugin: 'the-plan', key: 'plan' } as const, { tasks: [], approved: [], paused: [], started: [], checked: [], error: '' }, { shape: 'plan-8' })
+const plan = atom({ plugin: 'the-plan', key: 'plan' } as const, { tasks: [], questions: [], approved: [], paused: [], started: [], checked: [], error: '' }, { shape: 'plan-9' })
 const chosen = atom({ plugin: 'the-plan', key: 'chosen' } as const, '', { shape: 'chosen-1' })
 const told = atom({ plugin: 'the-plan', key: 'told' } as const, '', { shape: 'told-1' })
 const live = atom({ plugin: 'the-plan', key: 'live' } as const, { at: '', error: '', tasks: {} }, { shape: 'live-2' })
@@ -27,6 +28,18 @@ const STATUSES: readonly string[] = ['new', 'running', 'blocked', 'done']
 const aText = (v: unknown): string => (typeof v === 'string' ? v : '')
 const aList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
 const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {})
+
+// The rule of whose an ask is stands in daemon/asks.mjs, copied here word for word: a mod imports no file outside its folder.
+const ANOTHER = /^(?:Тойто|Toyto|Фронт|Wintermute|ревьюер|лид|сборщик)(?![\p{L}\p{N}])/iu
+const isHisAsk = (a: string): boolean => !ANOTHER.test(a.trim())
+const whomAnAskWaitsFor = (a: string): string => 'Ждёт: ' + a.trim().replace(/^([^\s:]+(?: \([^)]*\))?):\s*/, '$1 — ')
+// An ask is a string or {text, proof?, doneAt?}; one with a doneAt is closed and not shown.
+const asksOf = (v: unknown): string[] => (Array.isArray(v) ? v : []).map(a => (typeof a === 'string' ? a : rec(a).doneAt ? '' : aText(rec(a).text))).filter(a => a.trim() !== '')
+/** The questions of the lead that wait for him now (questions.json, written by bin/meander-ask and the app). */
+function openQuestionsOf(text: string): OpenQuestion[] {
+  const all = JSON.parse(text) as unknown
+  return (Array.isArray(all) ? all : []).map(rec).filter(q => q.state === 'open').map(q => ({ id: aText(q.id), task: aText(q.task), question: q.desk === true ? aText(q.header) || aText(q.question).slice(0, 200) : aText(q.question) }))
+}
 
 // A step is done or not: the bar counts steps, never a guess of a share.
 function stepsOf(v: unknown): Step[] {
@@ -43,7 +56,7 @@ function tasksOf(text: string): Task[] {
   return all.filter(t => !rec(t).offScreen).map(t => {
     const r = rec(t)
     const status = STATUSES.includes(aText(r.status)) ? (aText(r.status) as Task['status']) : 'new'
-    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: aList(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [], left: aList(r.left) }
+    return { id: aText(r.id), title: aText(r.title), status, note: aText(r.note), source: aText(r.source), explain: aText(r.explain), check: aText(r.check), asks: asksOf(r.asks), steps: stepsOf(r.steps), prs: Array.isArray(r.prs) ? r.prs.filter((n): n is number => typeof n === 'number') : [], left: aList(r.left) }
   })
 }
 
@@ -73,6 +86,8 @@ function liveOf(text: string): Live {
 
 /** What a held task waits for: the first «Ждёт: …» line of its «left», or nothing. */
 const whatItWaitsFor = (t: Task): string => t.left.map(s => s.trim()).find(s => /^Ждёт:/.test(s)) ?? ''
+/** Whom a task waits for: its «Ждёт: …» line, or the first ask of another. */
+const whomItWaitsFor = (t: Task): string => whatItWaitsFor(t) || t.asks.filter(a => !isHisAsk(a)).map(whomAnAskWaitsFor)[0] || ''
 
 // In a session that only shows the pane, a press reaches the lead: that session forwards it word for word.
 const RELAY = 'Если эта сессия не лид Tommos (' + LEAD + '): перешли сообщение ниже лиду через SendMessage (to: "' + LEAD + '") дословно и больше ничего не делай. Если ты лид, выполни его. '
@@ -87,9 +102,12 @@ export const register: Register = on => {
       try {
         const tasksText = await $.fs.read(TASKS)
         const approvalsText = (await $.fs.exists(APPROVALS)) ? await $.fs.read(APPROVALS) : '{"approved":[]}'
-        if (tasksText + approvalsText === seen) return
-        const value: Plan = { tasks: tasksOf(tasksText), ...approvalsOf(approvalsText), error: '' }
-        seen = tasksText + approvalsText
+        // A file of questions that cannot be read brings no button; the phone says it in words.
+        let questionsText = '[]', questions: OpenQuestion[] = []
+        try { if (await $.fs.exists(QUESTIONS)) { questionsText = await $.fs.read(QUESTIONS); questions = openQuestionsOf(questionsText) } } catch {}
+        if (tasksText + approvalsText + questionsText === seen) return
+        const value: Plan = { tasks: tasksOf(tasksText), questions, ...approvalsOf(approvalsText), error: '' }
+        seen = tasksText + approvalsText + questionsText
         await update($, plan, () => value)
       } catch (err) {
         seen = ''
@@ -205,15 +223,19 @@ export const register: Register = on => {
       const mine = number.has(t.id)
       const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps
       const st = mine ? stateOf(t) : null
+      // «Задать вопрос» stands only when something waits for him: an open question of the task, or an ask of his (23 Dec 2026).
+      const toAsk = [...p.questions.filter(q => q.task === t.id).map(q => '«' + q.question + '» (' + q.id + ', уже стоит в Meander)'), ...t.asks.filter(isHisAsk)]
+      // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
+      const waitsFor = t.status !== 'done' && (held.has(t.id) || (t.status === 'blocked' && toAsk.length === 0)) ? whomItWaitsFor(t) : ''
       return (
         <Box flexDirection="column" key={'row-' + t.id}>
           <Button key={'open-' + t.id} plain onPress={() => update($, chosen, c => (c === t.id ? '' : t.id))}>
             {mine ? number.get(t.id) + '. ' : held.has(t.id) ? '' : t.status === 'done' ? (p.checked.includes(t.id) ? '✓ ' : '○ ') : '? '}
             {st && <Text color={st.color}>{st.mark + ' '}</Text>}
-            {t.asks.length > 0 ? <Text color="red">{t.title}</Text> : t.title}
+            {toAsk.length > 0 ? <Text color="red">{t.title}</Text> : t.title}
           </Button>
-          {/* A row in Hold says what it waits for and offers «Запуск», which takes it back into the order (Yura, 16 Dec 2026). */}
-          {held.has(t.id) && t.status !== 'done' && whatItWaitsFor(t) !== '' && <Text dimColor>{'   ' + whatItWaitsFor(t)}</Text>}
+          {waitsFor !== '' && <Text dimColor>{'   ' + waitsFor}</Text>}
+          {/* A row in Hold offers «Запуск», which takes it back into the order (Yura, 16 Dec 2026). */}
           {held.has(t.id) && t.status !== 'done' && (
             <Box flexDirection="row" paddingLeft={3}>
               <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />
@@ -230,7 +252,8 @@ export const register: Register = on => {
             <Box flexDirection="column" paddingLeft={2}>
               {t.note !== '' && <Text>{t.note}</Text>}
               {t.prs.length > 0 && <Text dimColor>{'PR ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
-              {t.asks.map(a => <Text color="red">{'? ' + a}</Text>)}
+              {t.asks.filter(isHisAsk).map(a => <Text color="red">{'? ' + a}</Text>)}
+              {t.asks.filter(a => !isHisAsk(a)).map(whomAnAskWaitsFor).filter(a => a !== waitsFor).map(a => <Text color="yellow">{'… ' + a}</Text>)}
               {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : s.waits ? '… ' : '· ') + s.label}</Text>)}
               {t.source !== '' && <Text dimColor>{t.source}</Text>}
               {t.status !== 'done' && shown === t.id && t.explain.split('\n').map(line => <Text color="cyan">{line}</Text>)}
@@ -248,8 +271,8 @@ export const register: Register = on => {
                   {shown === t.id && (
                     <Button key={'ask-' + t.id} label="Всё равно непонятно" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Всё равно непонятно» у задачи «' + t.title + '» (' + t.id + '). Поясни её проще, в чате и в поле explain.' })} />
                   )}
-                  {t.asks.length > 0 && (
-                    <Button key={'decide-' + t.id} label="Задать вопрос" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Задать вопрос» у задачи «' + t.title + '» (' + t.id + '). Открой AskUserQuestion: один вопрос, первый из: ' + t.asks.join('; ') + '.' })} />
+                  {toAsk.length > 0 && (
+                    <Button key={'decide-' + t.id} label="Задать вопрос" onPress={() => void $.prompt.submit({ text: RELAY + 'Окно плана: ' + OWNER + ' нажал «Задать вопрос» у задачи «' + t.title + '» (' + t.id + '). Открой AskUserQuestion: один вопрос, первый из: ' + toAsk.join('; ') + '.' })} />
                   )}
                   {mine && turn.has(t.id) && <Button key={'pause-' + t.id} label="Hold" onPress={() => pause(t.id)} />}
                   {mine && !turn.has(t.id) && <Button key={'start-' + t.id} label="Запуск" onPress={() => start(t.id)} />}

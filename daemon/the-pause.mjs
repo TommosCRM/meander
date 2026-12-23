@@ -103,6 +103,16 @@ export const BOX_LOCK = /\/the-full-gate\.lock$|\/mirror\.lock$/
 /** fds: the targets of the open files of a process group (readlink of /proc/<pid>/fd/*). */
 export const holdsABoxLock = fds => fds.some(f => BOX_LOCK.test(String(f)))
 
+// The turn of the walks of the screens (the-crm, scripts/lib/one-walk-at-a-time.mjs). A child «flock» of the walk holds it, not
+// the walk: a walk that stands frozen keeps the turn, and on 23 Dec 2026 every other walk waited 20 minutes and failed.
+export const WALK_LOCK = /\/the-walk-of-the-screens\.lock$/
+/**
+ * True when the process belongs to a walk with the turn: it is the walk, one that the walk started (its browser), or one the walk
+ * runs under (the vitest that started it). p.pids: it and its parents; walks: [[the walk, its parents]]. Only the walk itself
+ * counts among p's parents: every builder of the box runs under one «claude», and that shared parent must shield nobody.
+ */
+export const keepsAWalkRunning = (p, walks) => walks.some(w => p.pids.includes(w[0]) || w.includes(p.pid))
+
 /** The worktrees a builder's brief names (its first line): the folders right beside the repository, not the repository itself. */
 export function briefPathsOf(first, repoDir) {
   let text = ''

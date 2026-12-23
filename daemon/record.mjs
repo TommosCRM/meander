@@ -2,7 +2,7 @@
 // Four things come from the record: which PRs a task has, what it waits for («Ждёт»), whether a builder works it, and «done».
 // Pure but for scanBuilders, which takes its file reads as arguments, so tests give fakes.
 
-import { openAsks, askText } from './asks.mjs'
+import { openAsks, askText, isHisAsk, whomAnAskWaitsFor } from './asks.mjs'
 import { prRef } from './steps.mjs'
 import { fullNow } from './the-turn.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
@@ -119,13 +119,14 @@ const hm = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/Lo
 
 /** For a running task, the first unproven step decides the line. own: the steps proven; steps: proveSteps' answer, same order.
  *  builder: the ms a builder began, or null. Returns {line, kind}; line is null when nothing is waited for. */
-/** The line from the record alone: a builder seen, else the gates of an open PR, else the asks (a person's question). null: nobody works it. */
+/** The line from the record alone: a builder seen, else the gates of an open PR, else the asks (his, then another's). null: nobody works it. */
 export function computedLine({ builder, open, asks }) {
   if (builder != null) return { line: 'Сборщик работает с ' + hm(builder), kind: 'builder' }
   const p = (open ?? [])[0]
   if (p) return { line: p.check?.conclusion === 'SUCCESS' && p.review?.conclusion === 'SUCCESS' ? 'Ждёт: слияние #' + p.n : 'Ждёт: гейты по #' + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + gate(p.review) + ')', kind: 'wait' }
-  const a = openAsks(asks).map(askText).find(x => x.trim())
-  if (a) return { line: 'Ждёт: Юрий (' + a.trim().slice(0, 80) + ')', kind: 'wait' }
+  const all = openAsks(asks), his = all.find(isHisAsk)
+  if (his) return { line: 'Ждёт: Юрий (' + askText(his).trim().slice(0, 80) + ')', kind: 'wait' }
+  if (all.length) return { line: whomAnAskWaitsFor(all[0]).slice(0, 100), kind: 'wait' }
   return { line: null, kind: 'idle' }
 }
 

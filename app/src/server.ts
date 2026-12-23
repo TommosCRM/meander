@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import {
   type AnsweredQuestion, type AskedQuestion, type FileQuestion, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
-  theStillUnclearMessage, theAnswerMessage, soonAfter, tasksOf, approvalsOf, type Live, type Press, type Task, type Words,
+  theStillUnclearMessage, theAnswerMessage, soonAfter, tasksOf, waitsForHim, approvalsOf, type Live, type Press, type Task, type Words,
 } from "./plan";
 import {
   MeanderDB, PlanChangedError, LEASE_KINDS, SLOT_KINDS, type EventRow, type FactRow, type HostMetricRow,
@@ -319,7 +319,7 @@ export function theApp(cfg: Config) {
       const open = good.filter((q) => q.state === "open" || (q.state === "answered" && !his.includes(q))).sort((a, b) => a.at.localeCompare(b.at));
       const odd = all.length - good.length, forged = open.filter((q) => q.state === "answered").length;
       view.questionsError = [odd ? `Вопросы: ${odd} не по формату, не показано` : "", forged ? `Вопросы: ${forged} с ответом без верной подписи, ответ не принят` : ""].filter(Boolean).join(". ");
-      view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options, desk }) => ({ id, at, title: titles.get(task) || task, header, question, situation, before, was, now, options, desk }));
+      view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options, desk }) => ({ id, at, task, title: titles.get(task) || task, header, question, situation, before, was, now, options, desk }));
       view.answered = his.filter((q) => t - Date.parse(q.answeredAt!) < ANSWERED_MS).sort((a, b) => b.answeredAt!.localeCompare(a.answeredAt!)).slice(0, 5)
         .map((q) => ({ id: q.id, question: theLineOf(q), answer: q.answer!, words: q.words, answeredAt: q.answeredAt! }));
 
@@ -685,8 +685,8 @@ export function theApp(cfg: Config) {
       if (path === "/api/say") {
         const b = await body<{ kind?: string; id?: string }>(req);
         const t = view.tasks.find((x) => x.id === b?.id);
-        if (!t || (b?.kind !== "unclear" && b?.kind !== "ask") || (b.kind === "ask" && !t.asks.length)) return json({ error: "Нет такой задачи или кнопки." }, { status: 400 });
-        append(b.kind === "ask" ? theQuestionMessage(cfg.who, t) : theStillUnclearMessage(cfg.who, t));
+        if (!t || (b?.kind !== "unclear" && b?.kind !== "ask") || (b.kind === "ask" && !waitsForHim(t, view.questions))) return json({ error: "Нет такой задачи или кнопки." }, { status: 400 });
+        append(b.kind === "ask" ? theQuestionMessage(cfg.who, t, view.questions.filter((q) => q.task === t.id).map((q) => ({ id: q.id, line: theLineOf(q) }))) : theStillUnclearMessage(cfg.who, t));
         emitEvent({ kind: "say", task_id: t.id, actor: cfg.who.owner, summary: `${cfg.who.owner}: ${b.kind} «${t.title}»` });
         tell();
         return json({ ok: true });
