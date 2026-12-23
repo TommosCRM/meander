@@ -331,7 +331,7 @@ function governorLoop() {
   const psiMemSome = h?.psi_mem_some ?? null;
 
   // Hysteresis for turn width (eliminates 23:00-23:02 flip-flop!)
-  prevFreeTurn = nextTurnFree(load1, cores, prevFreeTurn);
+  prevFreeTurn = nextTurnFree(busy3, prevFreeTurn);
   let turnIds: string[] = lastTurnIds;
   let first: string | null = lastFirst;
   try {

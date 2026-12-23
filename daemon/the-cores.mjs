@@ -9,7 +9,7 @@
 import { readFileSync, writeFileSync, readdirSync, readlinkSync, existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import os from 'node:os'
-import { theTurn } from './the-turn.mjs'
+import { theTurn, nextTurnFree } from './the-turn.mjs'
 import { ownerOf, pickToPause, looseProcs, holdsABoxLock, placesOf, whereOf, worktreesOf } from './the-pause.mjs'
 // MEANDER_CORES_DRY=1: a dry run that freezes and frees nothing (for a look at what it would do; cores.json says «dry»).
 const DRY = process.env.MEANDER_CORES_DRY === '1'
@@ -47,9 +47,10 @@ const order = () => { try { const tasks = JSON.parse(readFileSync(DIR + '/tasks.
   return placesOf({ tasks, approved: y.approved ?? [], paused: y.paused ?? [] }) } catch { return [] } }
 // The turn is Yura's one rule (daemon/the-turn.mjs, the same the hook of Agent reads; Yura, 16 Dec 13:25 and 18:24): the order up
 // to and including the first task that neither waits for him nor writes a fresh «full». No fixed width. The load is not read
-// here: the 80%-for-3-minutes pause below holds the cores; the hook reads the 70% load when a builder starts.
-const turnNow = () => { try { const tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')); const y = JSON.parse(readFileSync(DIR + '/yuri.json', 'utf8'))
-  return theTurn({ approved: y.approved ?? [], paused: y.paused ?? [], tasks: Array.isArray(tasks) ? tasks : tasks.tasks ?? [], now: Date.now() }) } catch { return null } }
+// here: its width goes by busy3, and the 80%-for-3-minutes pause below holds the cores.
+let freeTurn = false
+const turnNow = (busy3) => { try { const tasks = JSON.parse(readFileSync(DIR + '/tasks.json', 'utf8')); const y = JSON.parse(readFileSync(DIR + '/yuri.json', 'utf8'))
+  return theTurn({ approved: y.approved ?? [], paused: y.paused ?? [], tasks: Array.isArray(tasks) ? tasks : tasks.tasks ?? [], now: Date.now(), free: freeTurn = nextTurnFree(busy3 * 100, freeTurn) }) } catch { return null } }
 let lastTurn = '', lastRead = null
 // Pause: the lowest task's heavy processes go into a cgroup of that task, and the cgroup is frozen (cgroup.freeze = 1).
 // A frozen process keeps its memory and its place; nothing is killed, no signal reaches it or the shell that waits on it
@@ -79,7 +80,7 @@ setInterval(() => {
   const running = [...places.map(({ t, i }) => ({ t, i, ps: heavyOf(t) })), { t: { id: 'no-task', title: 'Процессы без задачи' }, i: 999, ps: loose }].filter(x => x.ps.length)
   let verdict = 'ядра в норме'
   // A plan it cannot read freezes and frees nothing by the order (fail-open for the guard; the hook is the one that refuses).
-  const got = turnNow(), read = got ?? lastRead ?? { turn: [], first: null }; if (got) lastRead = got
+  const got = turnNow(busy3), read = got ?? lastRead ?? { turn: [], first: null }; if (got) lastRead = got
   const turn = read.turn, inTurn = new Set(turn)
   // Stand the lowest: more than 80% busy for three minutes; never the first in the order, never the first task of the turn
   // that does not pass the turn on (the one meant to take every core); one step a minute.

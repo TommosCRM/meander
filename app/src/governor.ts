@@ -20,12 +20,7 @@ export const GOVERNOR_DEFAULTS = {
   cpuHighPct: 80,        // enter CPU pressure when 3-min busy >= 80%
   cpuFreezeFloorPct: 75, // NEVER order-freeze below 75% 3-min busy!
   cpuLowPct: 55,         // exit CPU pressure & unfreeze below 55%
-  // Load ratio hysteresis (load1 / cores)
-  loadHighRatio: 0.85,
-  loadLowRatio: 0.55,
-  // Turn width hysteresis (fixes the 23:00-23:02 thrashing!)
-  turnFreeEnterRatio: 0.50, // widen turn below 50% of cores (4.0 on 8c)
-  turnFreeExitRatio: 0.68,  // narrow turn only above 68% of cores (5.44 on 8c)
+  // No rule by load1 (Yura, 19 Dec): busy3, PSI and the RAM floor decide; the load is a number in a text.
   // Memory hysteresis (cgroup.freeze does NOT free RAM!)
   ramAvailLowMb: 10_240,    // < 10 GiB available -> refuse new heavy build slots & warn
   ramAvailRecoverMb: 14_336,// >= 14 GiB available -> exit RAM pressure
@@ -39,7 +34,7 @@ export const GOVERNOR_DEFAULTS = {
   perTaskCooldownMs: 5 * 60_000,
   // Hetzner & Oracle slot quotas
   hetznerSlots: { build: 1, typecheck: 2, vitest: 2, review: 1, gates: 2 } satisfies Record<SlotKind, number>,
-  oracleMaxLoad: 3.2, // 80% of 4 cores (gates_running still strictly blocks collectors)
+  oracleMaxLoad: 3.2, // 80% of 4 cores; Oracle's probe reads no CPU time, so its load stands for it (gates_running still strictly blocks collectors)
   oracleSlots: { build: 0, typecheck: 3, vitest: 2, review: 0, gates: 3 } satisfies Record<SlotKind, number>,
 };
 
@@ -49,7 +44,6 @@ export function classifyPressure(m: {
   ok: boolean;
   cores: number;
   cpu_avg3_pct: number;
-  load1: number;
   psi_cpu_some: number | null;
   psi_mem_some: number | null;
   ram_avail_mb: number;
@@ -59,15 +53,12 @@ export function classifyPressure(m: {
   if (!m.ok) return "offline";
   const wasCpu = prev === "cpu" || prev === "both";
   const wasRam = prev === "ram" || prev === "both";
-  const loadRatio = m.load1 / Math.max(1, m.cores);
 
   const cpuHigh =
     m.cpu_avg3_pct >= GOVERNOR_DEFAULTS.cpuHighPct ||
-    loadRatio >= GOVERNOR_DEFAULTS.loadHighRatio ||
     (m.psi_cpu_some !== null && m.psi_cpu_some >= GOVERNOR_DEFAULTS.psiCpuHigh);
   const cpuClear =
     m.cpu_avg3_pct < GOVERNOR_DEFAULTS.cpuLowPct &&
-    loadRatio < GOVERNOR_DEFAULTS.loadLowRatio &&
     (m.psi_cpu_some === null || m.psi_cpu_some < GOVERNOR_DEFAULTS.psiCpuHigh * 0.5);
   const cpu = wasCpu ? !cpuClear : cpuHigh;
 
@@ -87,12 +78,8 @@ export function classifyPressure(m: {
   return "ok";
 }
 
-/** Hysteresis for turn width (`free` flag) — eliminates razor-edge oscillation around load 4.0. */
-export function nextTurnFree(load1: number, cores: number, prevFree: boolean): boolean {
-  const ratio = load1 / Math.max(1, cores);
-  if (prevFree) return ratio <= GOVERNOR_DEFAULTS.turnFreeExitRatio;
-  return ratio < GOVERNOR_DEFAULTS.turnFreeEnterRatio;
-}
+/** Hysteresis for turn width (`free` flag), by busy3: one rule, in the-turn.mjs. */
+export { nextTurnFree } from "../../daemon/the-turn.mjs";
 
 export type GovernorAction =
   | { action: "none"; verdict: string }
@@ -137,8 +124,7 @@ export function decideGovernor(input: {
   busyNow?: number;
   lastGlobalAction?: "freeze" | "unfreeze" | null;
 }): GovernorAction {
-  const { now, busy1, busy3, load1, cores, ramAvailMb, pressure, running, stopped, lastGlobalActionAt, lastTaskActionAt } = input;
-  const loadRatio = load1 / Math.max(1, cores);
+  const { now, busy1, busy3, load1, ramAvailMb, pressure, running, stopped, lastGlobalActionAt, lastTaskActionAt } = input;
   const canGlobal = now - lastGlobalActionAt >= GOVERNOR_DEFAULTS.globalCooldownMs;
   const canTask = (id: string) => now - (lastTaskActionAt[id] ?? 0) >= GOVERNOR_DEFAULTS.perTaskCooldownMs;
 
@@ -150,7 +136,7 @@ export function decideGovernor(input: {
   //    A thaw follows a thaw after 10 s when the last 10 s show free cores; a full minute each kept the fourth frozen for 3 more.
   const canThaw = canGlobal || (input.lastGlobalAction === "unfreeze" && now - lastGlobalActionAt >= GOVERNOR_DEFAULTS.thawStepMs && (input.busyNow ?? 100) < GOVERNOR_DEFAULTS.cpuLowPct);
   if (stopped.length > 0 && canThaw) {
-    const cpuComfortable = busy3 < GOVERNOR_DEFAULTS.cpuLowPct && busy1 < GOVERNOR_DEFAULTS.cpuLowPct && loadRatio < GOVERNOR_DEFAULTS.loadLowRatio;
+    const cpuComfortable = busy3 < GOVERNOR_DEFAULTS.cpuLowPct && busy1 < GOVERNOR_DEFAULTS.cpuLowPct;
     const ordered = [...stopped].sort((a, b) => {
       const ia = running.find((r) => r.task_id === a.task)?.orderIndex ?? 998;
       const ib = running.find((r) => r.task_id === b.task)?.orderIndex ?? 998;
@@ -377,7 +363,7 @@ export function readHetznerMetrics(opts: {
   const psiMem = readPsi("memory");
   const cores = os.cpus().length || 8;
   const pressure = classifyPressure(
-    { ok: true, cores, cpu_avg3_pct: opts.busy3Pct, load1: l1 ?? 0, psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_avail_mb: mem.ramAvailMb, swap_total_mb: mem.swapTotalMb, swap_used_mb: mem.swapUsedMb },
+    { ok: true, cores, cpu_avg3_pct: opts.busy3Pct, psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_avail_mb: mem.ramAvailMb, swap_total_mb: mem.swapTotalMb, swap_used_mb: mem.swapUsedMb },
     opts.prevPressure,
   );
   return {
@@ -457,7 +443,7 @@ export async function probeOracleMetrics(opts: {
     const gatesRunning = kv.GATES === "1";
     const pct = Math.max(0, Math.min(100, Math.round(((l1 ?? 0) / cores) * 100)));
     const pressure = classifyPressure(
-      { ok: true, cores, cpu_avg3_pct: pct, load1: l1 ?? 0, psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_avail_mb: ramAvailMb, swap_total_mb: swapTotalMb, swap_used_mb: swapUsedMb },
+      { ok: true, cores, cpu_avg3_pct: pct, psi_cpu_some: psiCpu, psi_mem_some: psiMem, ram_avail_mb: ramAvailMb, swap_total_mb: swapTotalMb, swap_used_mb: swapUsedMb },
       opts.prevPressure ?? "ok",
     );
     const verdict = gatesRunning
