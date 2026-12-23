@@ -25,6 +25,22 @@ export const shortAgent = id => String(id).replace(/^.*\//, '').replace(/\.(json
 // A check run of GitHub (GraphQL): QUEUED, IN_PROGRESS, WAITING, PENDING, REQUESTED until COMPLETED.
 const inProgress = r => !!r && typeof r.status === 'string' && r.status !== 'COMPLETED'
 
+const CI_V2 = /^(CI v2 required verdict|gate-trigger|CI shard \d+\/\d+|Production Next\.js build \(merge_group \/ ci-v2-build\)|Real Postgres 17 migration proof \(UP -> PROOF -> DOWN -> UP\)|Postgres 17 connectivity check)$/
+/**
+ * The gates of a PR's head from GitHub's check suites ([{status, checkRuns: {nodes}}]): {check, review, semanticReview, ciV2}. A run
+ * that waits or runs stands for its name, else the newest one: GitHub keeps no order, and a run that waits may have no start yet.
+ * Between the last shard and the verdict no run of the CI is open, but its suite is not complete: that counts too.
+ */
+export function gatesOf(suites) {
+  const all = (suites ?? []).flatMap(s => s.checkRuns?.nodes ?? [])
+  const one = is => { const rs = all.filter(r => is(r.name ?? '')); return rs.find(inProgress) ?? rs.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null }
+  const suite = (suites ?? []).find(s => inProgress(s) && (s.checkRuns?.nodes ?? []).some(r => CI_V2.test(r.name ?? '')))
+  const ci = one(n => CI_V2.test(n))
+  return { check: one(n => n === 'check'), review: one(n => n === 'review'), semanticReview: one(n => n === 'semantic-review'), ciV2: inProgress(ci) ? ci : suite ? { name: 'CI v2', status: suite.status, conclusion: null } : one(n => n === 'CI v2 required verdict') }
+}
+/** The gates of a PR that wait or run now: [[name, run]]. */
+export const inCheck = p => [['check', p.check], ['review', p.review], ['ci-v2', p.ciV2], ['semantic-review', p.semanticReview]].filter(([, r]) => inProgress(r))
+
 /** A merge job armed for PR n: a command of this box that is a merge or arm script and names n as a whole number. */
 const JOB = /(merge-with-the-lock\.sh|scripts\/merge\b|(^|[\/\s])arm[\w-]*|[\w-]*then-merge[\w-]*)/
 export function armedJob(n, procs) {
@@ -73,7 +89,7 @@ export function busyReasons({ builder = null, ps = [], deploys = [], procs = [],
         const place = Number.isFinite(p.mergeQueuePosition) ? 'position ' + p.mergeQueuePosition + ', ' : ''
         out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in the merge queue (' + place + String(p.mergeQueueState ?? 'QUEUED').toLowerCase() + ')' })
       } else {
-        const g = [['check', p.check], ['review', p.review], ['ci-v2', p.ciV2], ['semantic-review', p.semanticReview]].filter(([, r]) => inProgress(r))
+        const g = inCheck(p)
         if (g.length) out.push({ kind: 'gates', pr: p.n, text: 'PR #' + p.n + ' in check (' + g.map(([k, r]) => k + ' ' + r.status.toLowerCase()).join(', ') + ')' })
       }
     }

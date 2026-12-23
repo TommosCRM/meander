@@ -5,6 +5,7 @@
 import { openAsks, askText, isHisAsk, whomAnAskWaitsFor } from './asks.mjs'
 import { prRef } from './steps.mjs'
 import { fullNow } from './the-turn.mjs'
+import { inCheck } from './busy.mjs'
 const ID = '[A-Za-z0-9][\\w.-]*'
 const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -65,7 +66,51 @@ export function agentTasksOf(firstLine) {
   try { const m = JSON.parse(firstLine)?.message?.content; c = typeof m === 'string' ? m : Array.isArray(m) ? m.map(x => x?.text ?? '').join('\n') : '' }
   catch { c = String(firstLine).replace(/\\n/g, '\n') }
   const m = c.slice(0, 6000).match(new RegExp('(?:^|\\n)[ \\t]*task:[ \\t]*(' + ID + '(?:[ \\t]*,[ \\t]*' + ID + ')*)', 'i'))
-  return m ? m[1].split(',').map(x => x.trim()) : []
+  // «task: the-id. Next piece…»: the full stop after the id is the sentence's.
+  return m ? m[1].split(',').map(x => x.trim().replace(/[.-]+$/, '')) : []
+}
+
+// ---- The task a builder works now: the last message of its own session that names one (23 Dec 2026) ----
+// Claude Code marks a message of the session that started the builder with this origin. A letter of another agent or a notification
+// has another one; a file or a tool's result that quotes the mark has its quotes escaped, so its bytes are not these.
+const FROM_ITS_SESSION = Buffer.from('"origin":{"kind":"coordinator"}')
+const CHUNK = 4e6
+/**
+ * The messages of its session in a transcript that name a task: {to: the bytes read so far, said: [{ids, at (ms), dirs}]}.
+ * read(from, n): a Buffer. was: the last answer. A transcript only grows (90 MB in an evening), so each look reads the new bytes alone.
+ */
+export function saidSince(read, size, was = null, dirsOf = () => []) {
+  const out = was && was.to <= size ? { to: was.to, said: [...was.said] } : { to: 0, said: [] }
+  let pos = out.to, rest = Buffer.alloc(0)
+  while (pos < size) {
+    const chunk = read(pos, Math.min(CHUNK, size - pos))
+    if (!chunk.length) break
+    pos += chunk.length
+    const b = rest.length ? Buffer.concat([rest, chunk]) : chunk, end = b.lastIndexOf(10) + 1
+    for (let i = b.indexOf(FROM_ITS_SESSION); i >= 0 && i < end;) {
+      const stop = b.indexOf(10, i), line = b.toString('utf8', b.lastIndexOf(10, i) + 1, stop)
+      let o; try { o = JSON.parse(line) } catch {}
+      const at = Date.parse(o?.timestamp ?? ''), ids = o?.type === 'user' && o.origin?.kind === 'coordinator' && Number.isFinite(at) ? agentTasksOf(line) : []
+      if (ids.length) out.said.push({ ids, at, dirs: dirsOf(line) })
+      i = b.indexOf(FROM_ITS_SESSION, stop)
+    }
+    // A line that is not yet whole waits for the next look.
+    rest = b.subarray(end)
+    out.to = pos - rest.length
+  }
+  return out
+}
+/** What a builder works now: {ids, from (ms, null when its first line has no moment), dirs (null: its brief's)}. The last message that
+ *  names a task of the plan decides, since the first message in a row about it; with no such message its brief (or retask.json) does. */
+export function worksNow(p, first, said, known) {
+  let began = null; try { began = Date.parse(JSON.parse(first).timestamp) || null } catch {}
+  const named = (said ?? []).filter(w => w.ids.some(id => known.includes(id))), last = named.at(-1)
+  if (!last) return { ids: retaskOf(p) ?? agentTasksOf(first), from: began, dirs: null }
+  const same = ids => ids.join() === last.ids.join()
+  let i = named.length - 1
+  while (i > 0 && same(named[i - 1].ids)) i--
+  if (i === 0 && same(agentTasksOf(first))) return { ids: last.ids, from: began ?? named[0].at, dirs: null, more: named.flatMap(w => w.dirs ?? []) }
+  return { ids: last.ids, from: named[i].at, dirs: named.slice(i).flatMap(w => w.dirs ?? []) }
 }
 
 /** The last line of a transcript that speaks (a model's answer or a tool's result); the lines of bookkeeping after it are skipped. */
@@ -86,14 +131,15 @@ export const BUSY_MS = 30 * 60000
  * (fs.stoppedAt(p): the moment of a «completed», «killed» or «failed» notification of its task-id) is no builder from that
  * moment, unless it wrote again after it (resumed): 17 Dec, a builder stopped by TaskStop still held its task busy 10 minutes.
  * Each entry also names its agents (agent-<id>), for the count of busy (busy.mjs).
+ * fs.said(p): the messages of its session (saidSince); known: every task of the plan, ids: the ones not done.
  */
-export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS, kindOf = () => 'builder', briefOf = null } = {}) {
+export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS, kindOf = () => 'builder', briefOf = null, known = ids } = {}) {
   const out = new Map()
   for (const p of fs.list()) {
     let m; try { m = fs.mtime(p) } catch { continue }
     if (!(now - m <= Math.max(windowMs, fs.tail ? busyMs : 0))) continue
     let first; try { first = fs.head(p) } catch { continue }
-    const named = (retaskOf(p) ?? agentTasksOf(first)).filter(id => ids.includes(id))
+    const w = worksNow(p, first, fs.said?.(p), known), named = w.ids.filter(id => ids.includes(id))
     if (!named.length) continue
     let tl = null
     if (fs.tail) { try { tl = fs.tail(p) } catch { tl = null } }
@@ -101,8 +147,7 @@ export function scanWorkers(fs, now, ids, { windowMs = 180000, busyMs = BUSY_MS,
     if (tl != null && endedTurn(tl)) continue
     if (now - m > windowMs && !(tl != null && /"stop_reason":"tool_use"|"tool_use_id":/.test(lastSpoken(tl)))) continue
     if (fs.stoppedAt) { let s = null; try { s = fs.stoppedAt(p) } catch { s = null } if (s != null && s >= m - 2000) continue }
-    let from = m; try { const ts = Date.parse(JSON.parse(first).timestamp); if (ts) from = ts } catch {}
-    const dirs = briefOf ? briefOf(first) : []
+    const from = w.from ?? m, dirs = w.dirs ?? [...(briefOf ? briefOf(first) : []), ...(w.more ?? [])]
     const agent = String(p).split('/').pop().replace(/\.(jsonl|output)$/, '')
     for (const id of named) { const o = out.get(id) ?? { from: Infinity, kinds: new Set(), dirs: new Set(), agents: new Set() }; o.from = Math.min(o.from, from); o.kinds.add(kindOf(p)); o.agents.add(agent); for (const d of dirs) o.dirs.add(d); out.set(id, o) }
   }
@@ -130,6 +175,8 @@ export function computedLine({ builder, open, asks }) {
   return { line: null, kind: 'idle' }
 }
 
+const gatesLine = p => p.inQueue ? 'Ждёт: очередь слияния, #' + p.n : 'Ждёт: гейты по #' + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + gate(p.review) + (inCheck(p).some(([k]) => k === 'ci-v2') ? ', CI: ' + gate(p.ciV2) : '') + ')'
+
 /** fresh: the hand words of the task are younger than 2 h; open: the task's open PRs; asks: its questions. */
 export function waitLine({ own, steps, by, builder, status, fresh = true, open = [], asks = [] }) {
   if (status !== 'running') return { line: null, kind: null }
@@ -152,7 +199,11 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
   const w = steps[i].worker
   if (w?.live?.since != null) return s.by === 'front' ? { line: 'Фронт работает с ' + hm(w.live.since), kind: 'front' } : { line: 'Сборщик работает с ' + hm(w.live.since), kind: 'builder' }
   if (w?.live?.pr != null) return { line: 'Ждёт: ' + s.by + ' (PR #' + w.live.pr + ')', kind: 'wait' }
-  if (w?.why) return working ? { line: working, kind: 'builder' } : { line: w.why, kind: 'wait' }
+  if (w?.why && working) return { line: working, kind: 'builder' }
+  // Nobody at the step, but a PR of the task is in check: the task waits for its gates (23 Dec 2026, 18:39, #4151).
+  const c = (open ?? []).find(p => p.inQueue || inCheck(p).length)
+  if (w?.why && c) return { line: gatesLine(c), kind: 'wait' }
+  if (w?.why) return { line: w.why, kind: 'wait' }
   return computedLine({ builder, open, asks })
 }
 
@@ -207,6 +258,7 @@ export function heldWhy({ n, task, liveSteps = [], procs = [], now = Date.now() 
 // A builder resumed for another part of a task names its old task in its brief (18 Dec: front's ae839a67 briefed «stripe-invoices»,
 // resumed for «main-invoice-system-screens», reopened the closed task and held the turn). retask.json beside this file says
 // {"<agent id or its first 8+ characters>": ["<task id>", ...]}: the task a builder works now, in the place of its brief's line.
+// A message of its session that names a task comes before both (worksNow): a resumed builder needs no line here any more.
 import { readFileSync as __readRetask } from 'node:fs'
 const __retaskFile = new URL('./retask.json', import.meta.url)
 function retaskOf(p) {
@@ -217,17 +269,15 @@ function retaskOf(p) {
 }
 
 // ---- 6. The record reopens a task that went on after its doneAt ----
-/** fs: {list(), mtime(p), head(p)}. The builders (any age, written after since) as [{id, start, mtime}]; head may be cached by the caller. */
-export function agentsSince(fs, since, ids) {
+/** fs: {list(), mtime(p), head(p), said(p)}. The builders (any age, written after since) as [{id, start, mtime}]; head may be cached by the caller. */
+export function agentsSince(fs, since, ids, known = ids) {
   const out = []
   for (const p of fs.list()) {
     let m; try { m = fs.mtime(p) } catch { continue }
     if (!(m > since)) continue
     let first; try { first = fs.head(p) } catch { continue }
-    const named = (retaskOf(p) ?? agentTasksOf(first)).filter(id => ids.includes(id))
-    if (!named.length) continue
-    let start = m; try { const ts = Date.parse(JSON.parse(first).timestamp); if (ts) start = ts } catch {}
-    for (const id of named) out.push({ id, start, mtime: m })
+    const w = worksNow(p, first, fs.said?.(p), known)
+    for (const id of w.ids) if (ids.includes(id)) out.push({ id, start: w.from ?? m, mtime: m })
   }
   return out
 }
