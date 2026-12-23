@@ -40,8 +40,30 @@ export function whyNot(q) {
   return long ? 'слишком длинно: ' + long[0] + ' не больше ' + MAX[long[0]] + ' знаков' : null
 }
 
+// A question of the window at the desk (AskUserQuestion) that stands on the phone too, whole and in its own words. The window's own
+// hooks judged its format before it opened; here is only what the phone can show.
+const DESK_MAX = { header: 60, question: 8000, label: 200, description: 1000 }
+/** The reason a question of the window cannot stand on the phone, or null. */
+export function whyNotFromTheDesk(q) {
+  if (!q || typeof q !== 'object' || Array.isArray(q)) return 'на входе один вопрос окна'
+  if (!text(q.task) || !text(q.question)) return 'нет задачи или вопроса'
+  if (q.multiSelect || (has(q.kind) && q.kind !== 'choice')) return 'телефон показывает только выбор одного ответа'
+  const options = Array.isArray(q.options) ? q.options : [], labels = options.map(o => text(o?.label))
+  if (options.length < 2 || options.length > 4 || labels.some(l => !l || l === OWN_ANSWER) || new Set(labels).size !== labels.length) return 'ответов от двух до четырёх, с разными названиями'
+  if (options.some(o => has(o.preview))) return 'у ответа есть образец, телефон его не показывает'
+  const long = [['header', q.header], ['question', q.question], ...options.flatMap(o => [['label', o.label], ['description', o.description]])].find(([k, v]) => String(v ?? '').length > DESK_MAX[k])
+  return long ? 'слишком длинно: ' + long[0] : null
+}
+/** The window's question in the file: its texts letter for letter, because the answer goes back to the window's call. */
+export const aDeskQuestion = (q, now) => ({
+  id: 'q-' + randomBytes(4).toString('hex'), at: new Date(now).toISOString(), task: text(q.task), header: text(q.header), question: q.question, situation: [],
+  options: q.options.map(o => ({ label: o.label, description: String(o.description ?? '') })), desk: true, state: 'open',
+})
+/** The one line that names a question: of a window's long text, its last line that asks. */
+export const theLineOf = q => (q.desk ? q.question.split('\n').map(text).filter(l => l.endsWith('?')).at(-1) || q.header || text(q.question).slice(0, 200) : q.question)
+
 /** Whether an entry of the file is a question the app may draw: another program could write anything there. */
-export const isAQuestion = q => /^q-[0-9a-f]{8}$/.test(q?.id ?? '') && !whyNot(Object.fromEntries(FIELDS.filter(k => has(q[k])).map(k => [k, q[k]])))
+export const isAQuestion = q => /^q-[0-9a-f]{8}$/.test(q?.id ?? '') && !(q.desk ? whyNotFromTheDesk(q) : whyNot(Object.fromEntries(FIELDS.filter(k => has(q[k])).map(k => [k, q[k]]))))
 
 /** The question as it stands in the file: only the fields of the format, and its id. */
 export function aQuestion(q, now) {

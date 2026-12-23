@@ -26,7 +26,7 @@ import {
 import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
-import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed } from "../../daemon/questions.mjs";
+import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed, theLineOf } from "../../daemon/questions.mjs";
 
 export type Config = {
   planDir: string;
@@ -314,21 +314,21 @@ export function theApp(cfg: Config) {
       const open = good.filter((q) => q.state === "open" || (q.state === "answered" && !his.includes(q))).sort((a, b) => a.at.localeCompare(b.at));
       const odd = all.length - good.length, forged = open.filter((q) => q.state === "answered").length;
       view.questionsError = [odd ? `Вопросы: ${odd} не по формату, не показано` : "", forged ? `Вопросы: ${forged} с ответом без верной подписи, ответ не принят` : ""].filter(Boolean).join(". ");
-      view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options }) => ({ id, at, title: titles.get(task) || task, header, question, situation, before, was, now, options }));
+      view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options, desk }) => ({ id, at, title: titles.get(task) || task, header, question, situation, before, was, now, options, desk }));
       view.answered = his.filter((q) => t - Date.parse(q.answeredAt!) < ANSWERED_MS).sort((a, b) => b.answeredAt!.localeCompare(a.answeredAt!)).slice(0, 5)
-        .map(({ id, question, answer, words, answeredAt }) => ({ id, question, answer: answer!, words, answeredAt: answeredAt! }));
+        .map((q) => ({ id: q.id, question: theLineOf(q), answer: q.answer!, words: q.words, answeredAt: q.answeredAt! }));
 
       // One push for one question, at once and never again, also after a restart: not under the ten-minute bound of push-rule.ts.
       const pushed = new Set<string>(JSON.parse(db.getMeta("questions_pushed") ?? "[]"));
       const fresh = view.questions.filter((q) => !pushed.has(q.id));
       if (fresh.length) {
         db.setMeta("questions_pushed", JSON.stringify([...all.map((q) => q.id).filter((id) => pushed.has(id)), ...fresh.map((q) => q.id)]));
-        for (const q of fresh) void cfg.send?.({ title: "Вопрос: " + q.title, body: q.question, lines: [q.question], url: "/?q=" + q.id, tag: q.id }).catch((e) => console.error("[push] not sent:", String(e).slice(0, 160)));
+        for (const q of fresh) void cfg.send?.({ title: "Вопрос: " + q.title, body: theLineOf(q), lines: [theLineOf(q)], url: "/?q=" + q.id, tag: q.id }).catch((e) => console.error("[push] not sent:", String(e).slice(0, 160)));
       }
       for (const q of his) {
         if (q.takenAt || t - (saidAt.get(q.id) ?? Date.parse(q.answeredAt!)) < SAY_AGAIN_MS) continue;
         saidAt.set(q.id, t);
-        append(theAnswerMessage(cfg.who, q, londonHour(q.answeredAt!), MEANDER_ASK));
+        append(theAnswerMessage(cfg.who, q, theLineOf(q), londonHour(q.answeredAt!), MEANDER_ASK));
       }
     } catch (e) {
       view.questionsError = "Вопросы не прочитаны: " + String(e).slice(0, 140);
@@ -361,8 +361,9 @@ export function theApp(cfg: Config) {
     }
     if (!done.q) { if (readTheQuestions()) tell(); return json({ error: done.error }, { status: done.status }); }
     // The file holds the answer now; a line that cannot be written is said again by readTheQuestions.
-    try { append(theAnswerMessage(cfg.who, done.q, londonHour(done.q.answeredAt!), MEANDER_ASK)); } catch (e) { console.error("[answer] not said:", String(e).slice(0, 160)); }
-    emitEvent({ kind: "answer", task_id: done.q.task, actor: cfg.who.owner, summary: `${cfg.who.owner} ответил: «${done.q.question}»` });
+    // An answer to the window's question goes back into the window's call (bin/meander-ask --desk); a line only when no one takes it.
+    try { if (!done.q.desk) append(theAnswerMessage(cfg.who, done.q, theLineOf(done.q), londonHour(done.q.answeredAt!), MEANDER_ASK)); } catch (e) { console.error("[answer] not said:", String(e).slice(0, 160)); }
+    emitEvent({ kind: "answer", task_id: done.q.task, actor: cfg.who.owner, summary: `${cfg.who.owner} ответил: «${theLineOf(done.q)}»` });
     readTheQuestions();
     tell();
     return json({ ok: true });
