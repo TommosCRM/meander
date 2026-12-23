@@ -108,8 +108,9 @@ export function changeQuestions(file, f) {
   } finally { rmSync(lock, { recursive: true, force: true }) }
 }
 
-// The signature covers what he read and what he answered: neither can be changed after it.
-const said = q => Buffer.from(JSON.stringify([q.id, q.task, q.header, q.question, q.situation, q.before ?? null, q.was ?? null, q.now ?? null, q.options, q.answer ?? null, q.words ?? null, q.answeredAt ?? null]))
+// The signature covers what he read, what he answered and the project whose plan asked: none can be changed after it. The project
+// stands last and only when the record has it, so an answer signed before the field (23 Dec 2026) stays true.
+const said = q => Buffer.from(JSON.stringify([q.id, q.task, q.header, q.question, q.situation, q.before ?? null, q.was ?? null, q.now ?? null, q.options, q.answer ?? null, q.words ?? null, q.answeredAt ?? null, ...(has(q.project) ? [q.project] : [])]))
 /** The app's signature of an answer (Ed25519, its private key in app/secrets). */
 export const signed = (q, privateKey) => sign(null, said(q), privateKey).toString('base64')
 /** Whether the app wrote this answer. An answer with no true signature is no answer. */

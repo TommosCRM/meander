@@ -14,7 +14,7 @@ const Q = {
 };
 const DESK = { ...aDeskQuestion({ task: "a", header: "Письма", question: "Три письма.\n\nСобираем в одну?", options: Q.options }, Date.parse(Q.at)), id: "q-0000000b" };
 let app: ReturnType<typeof theApp>, plan: string, words: string, state: string;
-const anApp = (wordsDir?: string) => theApp({ planDir: plan, approvalsFile: "approvals.json", who: { owner: "Alex", lead: "lead" }, stateDir: state, rpID: "plan.example", origin: ORIGIN, pages: { dir: plan, publicFiles: new Set() }, now: () => Date.parse("2026-12-23T14:52:07.123Z"), wordsDir });
+const anApp = (wordsDir?: string, repo: string | undefined = "org/plan") => theApp({ planDir: plan, approvalsFile: "approvals.json", who: { owner: "Alex", lead: "lead" }, stateDir: state, rpID: "plan.example", origin: ORIGIN, pages: { dir: plan, publicFiles: new Set() }, now: () => Date.parse("2026-12-23T14:52:07.123Z"), wordsDir, repo });
 beforeEach(() => {
   [plan, words, state] = ["plan-", "words-", "state-"].map((d) => mkdtempSync(join(tmpdir(), d))) as [string, string, string];
   writeFileSync(join(plan, "tasks.json"), JSON.stringify([{ id: "a", title: "A" }]));
@@ -43,6 +43,24 @@ it("an answer of either way leaves one line: numbered after the lines that stand
     expect(isHis(x.phone, pub)).toBe(true);
     expect(isHis({ ...x.phone, answer: "Да" }, pub)).toBe(false);
   }
+});
+
+it("the signature covers the project of the plan, from the config and never from the file; an answer signed before the field stays true", async () => {
+  const at = () => JSON.parse(readFileSync(join(plan, "questions.json"), "utf8"));
+  writeFileSync(join(plan, "questions.json"), JSON.stringify([{ ...Q, project: "org/other" }, { ...DESK, project: "org/other" }]));
+  expect((await answer({ id: Q.id, label: "Оплатить" })).status).toBe(200);
+  const pub = readFileSync(join(state, "answers.pub"), "utf8"), [q] = at();
+  expect(q.project).toBe("org/plan");
+  expect(lines()[0].phone.project).toBe("org/plan");
+  expect(isHis(q, pub)).toBe(true);
+  expect(isHis({ ...q, project: "org/other" }, pub)).toBe(false);
+  expect(isHis({ ...q, project: undefined }, pub)).toBe(false);
+  app = anApp(words, "");
+  expect((await answer({ id: DESK.id, label: "Оплатить" })).status).toBe(200);
+  const [, old] = at();
+  expect("project" in old).toBe(false);
+  expect(isHis(old, pub)).toBe(true);
+  expect(isHis({ ...old, project: "org/plan" }, pub)).toBe(false);
 });
 
 it("the same answer twice leaves one line, also when it is handed to the store twice", async () => {
