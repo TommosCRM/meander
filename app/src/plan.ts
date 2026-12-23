@@ -3,7 +3,7 @@
  * (pane/hooks/register.tsx). Pure: the server reads the files and hands their text here.
  */
 
-import { isHisAsk, whomAnAskWaitsFor } from "../../daemon/asks.mjs";
+import { hisWaitOf, isHisAsk, whomAnAskWaitsFor } from "../../daemon/asks.mjs";
 
 export type Status = "new" | "running" | "blocked" | "done";
 export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean; unread?: boolean; hand?: boolean };
@@ -125,8 +125,10 @@ export const whatItWaitsFor = (t: Task): string => t.left.map((s) => s.trim()).f
 /** The asks of a task that wait for him, and those that wait for another, each in words («Ждёт: Тойто — …»). */
 export const hisAsks = (t: Task): string[] => t.asks.filter(isHisAsk);
 export const othersAsks = (t: Task): string[] => t.asks.filter((a) => !isHisAsk(a)).map(whomAnAskWaitsFor);
-/** «Задать вопрос» stands only when something waits for him: an open question of the task, or an ask of his. */
-export const waitsForHim = (t: Task, questions: readonly { task: string }[] = []): boolean => hisAsks(t).length > 0 || questions.some((q) => q.task === t.id);
+/** The lines «Ждёт: Юра …» of a task. */
+export const hisWaits = (t: Task): string[] => t.left.map((s) => s.trim()).filter((s) => hisWaitOf(s) !== "");
+/** «Задать вопрос» stands only when something waits for him: an open question of the task, an ask of his, or a line «Ждёт: Юра …». */
+export const waitsForHim = (t: Task, questions: readonly { task: string }[] = []): boolean => hisAsks(t).length > 0 || hisWaits(t).length > 0 || questions.some((q) => q.task === t.id);
 /** Whom a task waits for: its «Ждёт: …» line, or the first ask of another. */
 export const whomItWaitsFor = (t: Task): string => whatItWaitsFor(t) || (othersAsks(t)[0] ?? "");
 
@@ -197,5 +199,5 @@ export function theOrderMessage(who: Who, tasks: Task[], after: Words): string {
 export const theDeclineMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Отказ» у задачи «" + t.title + "» (" + t.id + "). Это решение: задачу не делать. Останови её сборщиков, закрой её открытые PR с причиной, запиши отказ в inbox и в заметку задачи.";
 export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Всё равно непонятно» у задачи «" + t.title + "» (" + t.id + "). Поясни её проще, в чате и в поле explain.";
 /** open: the task's questions that stand in Meander now, each {id, line}: the lead asks one of those, and opens no second one. */
-export const theQuestionMessage = (who: Who, t: Task, open: { id: string; line: string }[] = []) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + [...open.map((q) => "«" + q.line + "» (" + q.id + ", уже стоит в Meander)"), ...hisAsks(t)].join("; ") + ".";
+export const theQuestionMessage = (who: Who, t: Task, open: { id: string; line: string }[] = []) => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Открой AskUserQuestion: один вопрос, первый из: " + [...open.map((q) => "«" + q.line + "» (" + q.id + ", уже стоит в Meander)"), ...hisAsks(t), ...hisWaits(t).map(hisWaitOf)].join("; ") + ".";
 export const theAnswerMessage = (who: Who, q: FileQuestion, line: string, hour: string, command: string) => theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + line + "», задача " + q.task + ") в " + hour + " по Лондону. " + (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") + " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово.";

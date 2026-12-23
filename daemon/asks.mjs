@@ -13,6 +13,10 @@ export const openAsks = asks => (Array.isArray(asks) ? asks : []).filter(a => as
 // An ask that begins with the name of another waits for that one; every other ask is his. Toyto is Тойто in Latin letters.
 const ANOTHER = /^(?:Тойто|Toyto|Фронт|Wintermute|ревьюер|лид|сборщик)(?![\p{L}\p{N}])/iu
 export const isHisAsk = a => !ANOTHER.test(askText(a).trim())
+// Yura, 9 Dec 2026, 19:55: a task that waits for him in a line «Ждёт: Юра …» of its «left» carries the button too.
+const HIS_WAIT = /^Ждёт:\s*(?:Юр(?:а|ы|е|у|ой|ий|ия|ию|ием|ии)|Yura|Yuri)(?![\p{L}\p{N}])/iu
+/** What a line of «left» waits for from him: the words after his name (the whole line when there are none), or '' when it is no wait of his. */
+export const hisWaitOf = line => { const s = String(line).trim(); return !HIS_WAIT.test(s) ? '' : s.replace(HIS_WAIT, '').replace(/^[\s,:—–-]+/, '').replace(/^\((.*)\)$/, '$1').trim() || s }
 /** Whom another's ask waits for, in words: «Тойто: две правки» is «Ждёт: Тойто — две правки». */
 export const whomAnAskWaitsFor = a => 'Ждёт: ' + askText(a).trim().replace(/^([^\s:]+(?: \([^)]*\))?):\s*/, '$1 — ')
 export const askProof = a => (a && typeof a === 'object' && a.proof && typeof a.proof === 'object') ? a.proof : null

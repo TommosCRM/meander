@@ -1,5 +1,5 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
-import { barOf, canDecline, hisAsks, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
+import { barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -286,7 +286,7 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
   if (chosen === t.id) {
     h += '<div class="body">';
     if (t.note) h += `<p>${esc(t.note)}</p>`;
-    for (const a of hisAsks(t)) h += `<p class="red">? ${esc(a)}</p>`;
+    for (const a of [...hisAsks(t), ...hisWaits(t).filter((s) => s !== waitsFor)]) h += `<p class="red">? ${esc(a)}</p>`;
     for (const a of othersAsks(t)) if (a !== waitsFor) h += `<p class="yellow">… ${esc(a)}</p>`;
     for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
     if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;

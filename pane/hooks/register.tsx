@@ -32,6 +32,8 @@ const rec = (v: unknown): Record<string, unknown> => (v && typeof v === 'object'
 // The rule of whose an ask is stands in daemon/asks.mjs, copied here word for word: a mod imports no file outside its folder.
 const ANOTHER = /^(?:Тойто|Toyto|Фронт|Wintermute|ревьюер|лид|сборщик)(?![\p{L}\p{N}])/iu
 const isHisAsk = (a: string): boolean => !ANOTHER.test(a.trim())
+const HIS_WAIT = /^Ждёт:\s*(?:Юр(?:а|ы|е|у|ой|ий|ия|ию|ием|ии)|Yura|Yuri)(?![\p{L}\p{N}])/iu
+const hisWaitOf = (line: string): string => { const s = line.trim(); return !HIS_WAIT.test(s) ? '' : s.replace(HIS_WAIT, '').replace(/^[\s,:—–-]+/, '').replace(/^\((.*)\)$/, '$1').trim() || s }
 const whomAnAskWaitsFor = (a: string): string => 'Ждёт: ' + a.trim().replace(/^([^\s:]+(?: \([^)]*\))?):\s*/, '$1 — ')
 // An ask is a string or {text, proof?, doneAt?}; one with a doneAt is closed and not shown.
 const asksOf = (v: unknown): string[] => (Array.isArray(v) ? v : []).map(a => (typeof a === 'string' ? a : rec(a).doneAt ? '' : aText(rec(a).text))).filter(a => a.trim() !== '')
@@ -223,8 +225,10 @@ export const register: Register = on => {
       const mine = number.has(t.id)
       const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps
       const st = mine ? stateOf(t) : null
-      // «Задать вопрос» stands only when something waits for him: an open question of the task, or an ask of his (23 Dec 2026).
-      const toAsk = [...p.questions.filter(q => q.task === t.id).map(q => '«' + q.question + '» (' + q.id + ', уже стоит в Meander)'), ...t.asks.filter(isHisAsk)]
+      // «Задать вопрос» stands only when something waits for him: an open question of the task, an ask of his (23 Dec 2026), or a
+      // «Ждёт: Юра …» line (his words of 9 Dec 19:55).
+      const hisWaits = t.left.map(s => s.trim()).filter(s => hisWaitOf(s) !== '')
+      const toAsk = [...p.questions.filter(q => q.task === t.id).map(q => '«' + q.question + '» (' + q.id + ', уже стоит в Meander)'), ...t.asks.filter(isHisAsk), ...hisWaits.map(hisWaitOf)]
       // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
       const waitsFor = t.status !== 'done' && (held.has(t.id) || (t.status === 'blocked' && toAsk.length === 0)) ? whomItWaitsFor(t) : ''
       return (
@@ -252,7 +256,7 @@ export const register: Register = on => {
             <Box flexDirection="column" paddingLeft={2}>
               {t.note !== '' && <Text>{t.note}</Text>}
               {t.prs.length > 0 && <Text dimColor>{'PR ' + t.prs.map(n => '#' + n).join(' ')}</Text>}
-              {t.asks.filter(isHisAsk).map(a => <Text color="red">{'? ' + a}</Text>)}
+              {[...t.asks.filter(isHisAsk), ...hisWaits.filter(s => s !== waitsFor)].map(a => <Text color="red">{'? ' + a}</Text>)}
               {t.asks.filter(a => !isHisAsk(a)).map(whomAnAskWaitsFor).filter(a => a !== waitsFor).map(a => <Text color="yellow">{'… ' + a}</Text>)}
               {steps.map(s => <Text color={inkOf(s)} dimColor={inkOf(s) === undefined}>{(s.done ? '✓ ' : s.runs ? '▶ ' : s.red ? '✗ ' : s.waits ? '… ' : '· ') + s.label}</Text>)}
               {t.source !== '' && <Text dimColor>{t.source}</Text>}
