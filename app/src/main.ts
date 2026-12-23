@@ -12,7 +12,7 @@
  * Secrets (state.json passkeys/sessions/push, vapid.json, agent.token) stay in app/secrets/ (0700/0600).
  * SQLite database (meander.sqlite, WAL) lives in C.stateDir (~/.local/state/meander) alongside busy.json/where.json.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import os from "node:os";
 import * as webpush from "web-push";
@@ -20,8 +20,8 @@ import { theApp } from "./server";
 import { theConfig, theWordsDir } from "./config";
 import type { MemHog } from "./db";
 import {
-  decideGovernor, factsOfProcess, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
-  scanHeavyProcessesForTask, scanTopMemoryHogs, type GovernorCandidate, type PressureState, type StoppedEntry,
+  decideGovernor, factsOfProcess, holdTheBox, nextTurnFree, probeOracleMetrics, readHetznerMetrics, sampleProcStat,
+  scanHeavyProcessesForTask, scanTopMemoryHogs, walksWithATurn, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
 import {
   evaluateHostAlerts, findRunawayProcesses, readOomKillCount, scanUserProcesses,
@@ -29,7 +29,7 @@ import {
 } from "./memory-guardian";
 import type { APush } from "./push-rule";
 import { theTurn } from "../../daemon/the-turn.mjs";
-import { holdsABoxLock, looseProcs, movesOf, ownerOf, placesOf, whereOf, worktreesOf } from "../../daemon/the-pause.mjs";
+import { looseProcs, movesOf, ownerOf, placesOf, whereOf, worktreesOf } from "../../daemon/the-pause.mjs";
 
 const APP_ROOT = join(import.meta.dir, "..");
 const REPO_ROOT = join(APP_ROOT, "..");
@@ -155,10 +155,6 @@ const readWorktrees = () => {
 
 const readWhere = (): Record<string, unknown> => {
   try { return JSON.parse(readFileSync(join(DATA_DIR, "where.json"), "utf8")); } catch { return {}; }
-};
-
-const fdsOf = (pid: number): string[] => {
-  try { return readdirSync(`/proc/${pid}/fd`).map((f) => { try { return readlinkSync(`/proc/${pid}/fd/${f}`); } catch { return ""; } }); } catch { return []; }
 };
 
 const cpuPctOfPids = (pids: number[]): number => {
@@ -322,6 +318,7 @@ function governorLoop() {
   const frozenUnder = (pid: number) => stopped.find((s) => s.task !== "no-task" && s.pids.includes(pid))?.task ?? null;
 
   const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid));
+  const walks = walksWithATurn();
   const heavyOf = (id: string) => scanned.filter((p) => p.task === id);
   const loose = scanned.filter((p) => !p.task || !ordered.some((t) => t.id === p.task));
 
@@ -373,9 +370,9 @@ function governorLoop() {
     if (!alive) cgroupSignal([], "unfreeze", s.task);
     return alive;
   });
-  // Keep any new heavy child of an already frozen task inside its cgroup, but never one that holds a lock of the box
+  // Keep any new heavy child of an already frozen task inside its cgroup, but never one that holds a lock of the box or belongs to a walk with the turn
   for (const s of stopped) {
-    const fresh = heavyOf(s.task).filter((p) => !s.pids.includes(p.pid) && !holdsABoxLock(p.pids.flatMap(fdsOf))).map((p) => p.pid);
+    const fresh = heavyOf(s.task).filter((p) => !s.pids.includes(p.pid) && !holdTheBox([p], walks)).map((p) => p.pid);
     if (fresh.length) {
       cgroupSignal(fresh, "freeze", s.task);
       s.pids.push(...fresh);
@@ -389,8 +386,7 @@ function governorLoop() {
 
   const candidates: GovernorCandidate[] = runningRows.map((x) => {
     const pids = x.ps.map((p) => p.pid);
-    const fds = [...new Set(x.ps.flatMap((p) => p.pids ?? [p.pid]))].flatMap(fdsOf);
-    const locked = holdsABoxLock(fds);
+    const locked = holdTheBox(x.ps, walks);
     // Only shell out to `ps` when CPU is genuinely elevated (>= 65%) or already monitoring a frozen task
     const cpuPct = busy3 >= 65 ? cpuPctOfPids(pids) : 0;
     return {

@@ -12,6 +12,7 @@
  */
 import { readdirSync, readFileSync, readlinkSync, statfsSync } from "node:fs";
 import os from "node:os";
+import { holdsABoxLock, keepsAWalkRunning, WALK_LOCK } from "../../daemon/the-pause.mjs";
 import type { HostMetricRow, MemHog, SlotKind, SlotRow } from "./db";
 
 // ---- Tuned thresholds (hysteresis prevents oscillation!) ----
@@ -485,20 +486,49 @@ export async function probeOracleMetrics(opts: {
   }
 }
 
+const parentOf = (pid: number, proc: string) => Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`${proc}/${pid}/status`, "utf8"))?.[1] ?? 0);
+/** What the open files of a process point at. */
+const fdsOf = (pid: number, proc: string): string[] => {
+  try { return readdirSync(`${proc}/${pid}/fd`).map((f) => { try { return readlinkSync(`${proc}/${pid}/fd/${f}`); } catch { return ""; } }); } catch { return []; }
+};
+
+/**
+ * The walks of the screens that hold their turn or wait for it: each one's process and its parents, nearest first. A walk
+ * keeps its turn through a child «flock», in a process group of its own, so neither the walk nor its parents hold the file.
+ */
+export function walksWithATurn(proc = "/proc"): number[][] {
+  let entries: string[] = [];
+  try { entries = readdirSync(proc).filter((p) => /^[0-9]+$/.test(p)); } catch { return []; }
+  return entries.flatMap((p) => {
+    try {
+      if (readFileSync(`${proc}/${p}/comm`, "utf8").trim() !== "flock") return [];
+      if (!fdsOf(Number(p), proc).some((f) => WALK_LOCK.test(f))) return [];
+      const walk = factsOfProcess(parentOf(Number(p), proc), proc);
+      return walk?.pids.length ? [walk.pids] : [];
+    } catch { return []; }
+  });
+}
+
+/** True when a stop of these processes would stall the box: one of them holds a lock that every session waits on, or belongs to a walk with the turn. */
+export function holdTheBox(ps: Array<{ pid: number; pids: number[] }>, walks: number[][], proc = "/proc"): boolean {
+  return ps.some((p) => keepsAWalkRunning(p, walks))
+    || holdsABoxLock([...new Set(ps.flatMap((p) => p.pids))].flatMap((pid) => fdsOf(pid, proc)));
+}
+
 export type ProcessFacts = { pid: number; cwd: string; cmd: string; chain: string[]; cwds: string[]; pids: number[] };
 /** What ownerOf reads of a process: its command and folder, and those of its parents, up to 12; null when it is gone. */
-export function factsOfProcess(pid: number): ProcessFacts | null {
+export function factsOfProcess(pid: number, proc = "/proc"): ProcessFacts | null {
   try {
-    const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").slice(0, 100);
-    const cwd = readlinkSync(`/proc/${pid}/cwd`);
+    const cmd = readFileSync(`${proc}/${pid}/cmdline`, "utf8").replace(/\0/g, " ").slice(0, 100);
+    const cwd = readlinkSync(`${proc}/${pid}/cwd`);
     const chain: string[] = [], cwds: string[] = [], pids: number[] = [];
     let cur = pid;
     for (let k = 0; k < 12 && cur > 1; k++) {
       try {
-        chain.push(readFileSync(`/proc/${cur}/cmdline`, "utf8").replace(/\0/g, " ").trim());
+        chain.push(readFileSync(`${proc}/${cur}/cmdline`, "utf8").replace(/\0/g, " ").trim());
         pids.push(cur);
-        if (k > 0) { try { cwds.push(readlinkSync(`/proc/${cur}/cwd`)); } catch {} }
-        cur = Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${cur}/status`, "utf8"))?.[1] ?? 0);
+        if (k > 0) { try { cwds.push(readlinkSync(`${proc}/${cur}/cwd`)); } catch {} }
+        cur = parentOf(cur, proc);
       } catch { break; }
     }
     return { pid, cwd, cmd, chain, cwds, pids };

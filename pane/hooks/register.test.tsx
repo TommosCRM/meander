@@ -9,14 +9,18 @@ const TASKS = JSON.stringify([
   { id: 'a', title: 'Первая', status: 'running', note: 'заметка а', source: '', explain: 'Просто.\nИ ясно.', steps, prs: [7, 8] },
   { id: 'b', title: 'Вторая', status: 'new', note: '', source: '' },
   { id: 'd', title: 'Четвёртая', status: 'new', note: '', source: '', asks: ['Какой порог'], left: ['Фронт: картинка', 'Ждёт: ответ Саши'] },
+  { id: 'e', title: 'Пятая', status: 'blocked', note: '', source: '', asks: ['Тойто: две правки цены'] },
+  { id: 'f', title: 'Шестая', status: 'blocked', note: '', source: '', asks: ['Фронт чинит кнопку', { text: 'Подключить Stripe' }, { text: 'Старый вопрос', doneAt: '1970-01-01T00:00:00.000Z' }] },
+  { id: 'g', title: 'Седьмая', status: 'running', note: '', source: '' },
   { id: 'c', title: 'Третья', status: 'done', note: '', source: '', check: 'Откройте страницу.' },
 ])
+const QUESTIONS = JSON.stringify([{ id: 'q-0000000a', task: 'g', question: 'Берём А?', state: 'open' }, { id: 'q-0000000b', task: 'b', question: 'Снятый?', state: 'withdrawn' }, { id: 'q-0000000c', task: 'e', question: 'Отвеченный?', state: 'answered' }])
 const LIVE = { at: '1970-01-01T00:00:00.000Z', ok: true, tasks: { a: { working: true, now: [{ text: 'тесты #7', since: '1970-01-01T00:00:00.000Z' }], waits: [], steps: [steps[0], { label: 'два', done: false, runs: true }, steps[2]] } } }
 
 for (const surface of ['terminal', 'desktop'] as const) {
   test('approve, order, pause, start and drop on ' + surface, async ($, on) => {
-    const files = new Map<string, string>([['tasks', TASKS]])
-    const key = (p: string) => (p.endsWith('tasks.json') ? 'tasks' : 'approvals')
+    const files = new Map<string, string>([['tasks', TASKS], ['questions', QUESTIONS]])
+    const key = (p: string) => (p.endsWith('tasks.json') ? 'tasks' : p.endsWith('questions.json') ? 'questions' : 'approvals')
     const approvals = () => JSON.parse(files.get('approvals')!) as { approved: string[]; paused: string[]; started: string[]; checked: string[] }
     on('fs.read', (_, e) => ({ value: files.get(key(e.path))! }))
     on('fs.exists', (_, e) => ({ value: files.has(key(e.path)) }))
@@ -32,7 +36,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     on('session.start', (_, e) => ({ cwd: e.cwd }))
     await $.session.start({ cwd: '/', surface, isInteractive: true })
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /Ждёт вашего утверждения \(3\)/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Ждёт вашего утверждения \(6\)/ })).toBeTruthy()
     // Pause and start stand only under an approved task.
     await ui.press({ key: 'open-a' })
     expect(await ui.find({ type: 'Button', key: 'pause-a' })).toBeFalsy()
@@ -52,6 +56,23 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.press({ key: 'decide-d' })
     expect(prompts.slice(before).join()).toMatch(/Задать вопрос.*Какой порог/)
     expect(await ui.find({ type: 'Button', key: 'decide-b' })).toBeFalsy()
+    // 23 Dec 2026: an ask that begins with another's name waits for that one: its row says whom, with no red and no button.
+    expect(await ui.find({ type: 'Text', text: /^ *Ждёт: Тойто — две правки цены$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^Пятая$/, props: { color: 'red' } } as never)).toBeFalsy()
+    await ui.press({ key: 'open-e' })
+    expect(await ui.find({ type: 'Button', key: 'tell-e' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'decide-e' })).toBeFalsy()
+    await ui.press({ key: 'open-b' })
+    expect(await ui.find({ type: 'Button', key: 'decide-b' })).toBeFalsy()
+    // His ask beside another's: the order to the lead names his alone. An ask closed by its proof is not said.
+    await ui.press({ key: 'open-f' })
+    await ui.press({ key: 'decide-f' })
+    expect(prompts.at(-1)).toMatch(/первый из: Подключить Stripe\.$/)
+    // An open question of the task in questions.json brings the button too.
+    await ui.press({ key: 'open-g' })
+    await ui.press({ key: 'decide-g' })
+    expect(prompts.at(-1)).toContain('«Берём А?» (q-0000000a, уже стоит в Meander)')
+    await ui.press({ key: 'open-d' })
     // The third waits for its turn and can be started; a task in the turn can be put on Hold.
     expect(await ui.find({ type: 'Button', key: 'open-d' })).toBeTruthy()
     await ui.press({ key: 'start-d' })

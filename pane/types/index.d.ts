@@ -1,6 +1,7 @@
 export type Step = { label: string; done: boolean; runs: boolean; red: boolean; waits?: boolean; unproven?: boolean; unread?: boolean; hand?: boolean }
 export type Task = { id: string; title: string; status: 'new' | 'running' | 'blocked' | 'done'; note: string; source: string; explain: string; check: string; asks: string[]; steps: Step[]; prs: number[]; left: string[] }
-export type Plan = { tasks: Task[]; approved: string[]; paused: string[]; started: string[]; checked: string[]; error: string }
+export type OpenQuestion = { id: string; task: string; question: string }
+export type Plan = { tasks: Task[]; questions: OpenQuestion[]; approved: string[]; paused: string[]; started: string[]; checked: string[]; error: string }
 export type Act = { text: string; since: string }
 export type LiveTask = { working: boolean; now: Act[]; waits: Act[]; steps: Step[] }
 export type Stood = { task: string; title: string; since: string }
