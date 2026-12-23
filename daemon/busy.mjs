@@ -26,20 +26,44 @@ export const shortAgent = id => String(id).replace(/^.*\//, '').replace(/\.(json
 const inProgress = r => !!r && typeof r.status === 'string' && r.status !== 'COMPLETED'
 
 const CI_V2 = /^(CI v2 required verdict|gate-trigger|CI shard \d+\/\d+|Production Next\.js build \(merge_group \/ ci-v2-build\)|Real Postgres 17 migration proof \(UP -> PROOF -> DOWN -> UP\)|Postgres 17 connectivity check)$/
+const VERDICT = 'CI v2 required verdict', SHARD = /^CI shard (\d+)\/(\d+)$/, REFUSED = /^(FAILURE|TIMED_OUT|STARTUP_FAILURE|ACTION_REQUIRED)$/
+/** One run for a name: the one that waits or runs, else the newest one that ended. A skipped run says nothing. */
+const oneOf = (runs, name) => { const rs = runs.filter(r => r.name === name && r.conclusion !== 'SKIPPED'); return rs.find(inProgress) ?? rs.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null }
 /**
- * The gates of a PR's head from GitHub's check suites ([{status, checkRuns: {nodes}}]): {check, review, semanticReview, ciV2}. A run
- * that waits or runs stands for its name, else the newest one: GitHub keeps no order, and a run that waits may have no start yet.
- * Between the last shard and the verdict no run of the CI is open, but its suite is not complete: that counts too.
+ * The tests of a head are CI v2 alone. Of its suites (a label or a second start makes a new one) the one that waits or runs decides,
+ * else the one that began last. Red as soon as a shard, a job or the verdict failed; green only by the verdict; between the last shard and
+ * the verdict no run is open, but the suite is not complete: that is still a run. A verdict that failed because a run was cancelled is no
+ * red. {status, conclusion, startedAt, passed, of}: how many shards passed, of how many.
  */
-export function gatesOf(suites) {
-  const all = (suites ?? []).flatMap(s => s.checkRuns?.nodes ?? [])
-  const one = is => { const rs = all.filter(r => is(r.name ?? '')); return rs.find(inProgress) ?? rs.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''))[0] ?? null }
-  const suite = (suites ?? []).find(s => inProgress(s) && (s.checkRuns?.nodes ?? []).some(r => CI_V2.test(r.name ?? '')))
-  const ci = one(n => CI_V2.test(n))
-  return { check: one(n => n === 'check'), review: one(n => n === 'review'), semanticReview: one(n => n === 'semantic-review'), ciV2: inProgress(ci) ? ci : suite ? { name: 'CI v2', status: suite.status, conclusion: null } : one(n => n === 'CI v2 required verdict') }
+function testsOf(suites) {
+  const cis = suites.map(s => ({ s, runs: (s.checkRuns?.nodes ?? []).filter(r => CI_V2.test(r.name ?? '') && r.conclusion !== 'SKIPPED') })).filter(x => x.runs.length)
+    .map(x => ({ runs: x.runs, open: inProgress(x.s) || x.runs.some(inProgress), from: x.runs.map(r => r.startedAt).filter(Boolean).sort()[0] ?? '~' }))
+  const ci = cis.sort((a, b) => b.open - a.open || b.from.localeCompare(a.from))[0]
+  if (!ci) return null
+  const runs = [...new Set(ci.runs.map(r => r.name))].map(n => oneOf(ci.runs, n)), verdict = runs.find(r => r.name === VERDICT), shards = runs.filter(r => SHARD.test(r.name))
+  const cancelled = runs.some(r => r.conclusion === 'CANCELLED')
+  const out = { startedAt: shards.map(r => r.startedAt).filter(Boolean).sort()[0] ?? null, passed: shards.filter(r => r.conclusion === 'SUCCESS').length, of: Math.max(shards.length, ...shards.map(r => Number(SHARD.exec(r.name)[2]))) }
+  if (runs.some(r => r !== verdict && REFUSED.test(r.conclusion ?? '')) || (REFUSED.test(verdict?.conclusion ?? '') && !cancelled)) return { status: 'COMPLETED', conclusion: 'FAILURE', ...out }
+  if (ci.open) return { status: out.passed || runs.some(r => r.status === 'IN_PROGRESS') ? 'IN_PROGRESS' : 'QUEUED', conclusion: null, ...out }
+  return { status: 'COMPLETED', conclusion: verdict?.conclusion === 'SUCCESS' ? 'SUCCESS' : cancelled ? 'CANCELLED' : null, ...out }
 }
+/** The review of a head is both reviews, «review» and «semantic-review»: refused when either refused, passed only when both passed. */
+function reviewOf(runs) {
+  const both = ['review', 'semantic-review'].map(n => oneOf(runs, n)), seen = both.filter(Boolean)
+  if (!seen.length) return null
+  const open = seen.filter(inProgress), startedAt = seen.map(r => r.startedAt).filter(Boolean).sort()[0] ?? null
+  if (seen.some(r => REFUSED.test(r.conclusion ?? ''))) return { status: 'COMPLETED', conclusion: 'FAILURE', startedAt }
+  if (open.length) return { status: open.find(r => r.status === 'IN_PROGRESS')?.status ?? open[0].status, conclusion: null, startedAt }
+  return { status: 'COMPLETED', conclusion: both.every(r => r?.conclusion === 'SUCCESS') ? 'SUCCESS' : null, startedAt }
+}
+/**
+ * The gates of a PR's head from GitHub's check suites ([{status, checkRuns: {nodes}}]): {check: the tests, review: the review}. Every
+ * reader (the line, the steps, the count of busy, the pane) takes them from here. The run named «check» is the old gates' own: it holds
+ * no merge (the ruleset asks for CI v2's verdict and semantic-review), so it is not read (23 Dec 2026, 20:24: #4157 «тесты красные»).
+ */
+export const gatesOf = suites => ({ check: testsOf(suites ?? []), review: reviewOf((suites ?? []).flatMap(s => s.checkRuns?.nodes ?? [])) })
 /** The gates of a PR that wait or run now: [[name, run]]. */
-export const inCheck = p => [['check', p.check], ['review', p.review], ['ci-v2', p.ciV2], ['semantic-review', p.semanticReview]].filter(([, r]) => inProgress(r))
+export const inCheck = p => [['tests', p.check], ['review', p.review]].filter(([, r]) => inProgress(r))
 
 /** A merge job armed for PR n: a command of this box that is a merge or arm script and names n as a whole number. */
 const JOB = /(merge-with-the-lock\.sh|scripts\/merge\b|(^|[\/\s])arm[\w-]*|[\w-]*then-merge[\w-]*)/
@@ -71,7 +95,7 @@ export function worktreeProc(dirs, procEntries) {
 /**
  * The reasons the record holds a task busy: [{kind, text, since?, pr?}]; [] when nothing works it.
  * builder: scanWorkers' entry of the task ({from, agents}) or null. ps: the task's PRs as plan-live reads them
- * ({n, state, draft, merged, live, mergedAt, check, review}). deploys: the deploy runs ({status, createdAt}). procs: command lines.
+ * ({n, state, draft, merged, live, mergedAt, check, review}: gatesOf). deploys: the deploy runs ({status, createdAt}). procs: command lines.
  * waits: what the step in hand waits for by the record (a nightly date, a mail). peer: peerWait's answer.
  * dirs: the task's worktrees (trees, dirs, learnedTrees, builder dirs). workProcs: [{cmd, cwd}] from /proc.
  */

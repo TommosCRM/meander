@@ -89,9 +89,9 @@ const ended = () => SUITES().map((s) => ({ status: "COMPLETED", checkRuns: { nod
 
 describe("a PR in check", () => {
   it("is in check while any of its required runs waits or runs, whichever it is", () => {
-    expect(busySaid(busyReasons({ ps: [pr(SUITES())] }))).toBe("busy: PR #4151 in check (check queued, ci-v2 queued)");
+    expect(busySaid(busyReasons({ ps: [pr(SUITES())] }))).toBe("busy: PR #4151 in check (tests in_progress)");
     expect(busyReasons({ ps: [pr(ended())] })).toEqual([]);
-    for (const name of ["check", "review", "semantic-review", "CI shard 2/3", "CI v2 required verdict"]) for (const status of ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING"]) {
+    for (const name of ["review", "semantic-review", "CI shard 2/3", "CI v2 required verdict"]) for (const status of ["QUEUED", "IN_PROGRESS", "WAITING", "PENDING"]) {
       const s = ended();
       // A run that waits may have no start yet: it is not older than the one that ended.
       s[1]!.checkRuns.nodes.push(run(name, status, null, null));
@@ -102,14 +102,14 @@ describe("a PR in check", () => {
     const s = ended(); s[0]!.status = "QUEUED";
     expect(busyReasons({ ps: [pr(s)] })).toEqual([]);
     s[3]!.status = "IN_PROGRESS";
-    expect(busySaid(busyReasons({ ps: [pr(s)] }))).toBe("busy: PR #4151 in check (ci-v2 in_progress)");
+    expect(busySaid(busyReasons({ ps: [pr(s)] }))).toBe("busy: PR #4151 in check (tests in_progress)");
   });
 
   const own = [{ label: "Фронт: картинка свёрнутой беседы", by: "front" }], WHY = "Никто не работает: нет сборщика фронта с «task: " + FOLD + "»";
   const lineOf = (p: any, over = {}) => waitLine({ own, steps: [{ done: false, worker: { why: WHY } }], by: new Map(), builder: null, status: "running", open: [p], asks: [], ...over });
   it("the task's line waits for its gates, not «Никто не работает», and it does not nag", () => {
     const w = lineOf(pr(SUITES()));
-    expect(w).toEqual({ line: "Ждёт: гейты по #4151 (проверка: в очереди, ревью: прошла, CI: в очереди)", kind: "wait" });
+    expect(w).toEqual({ line: "Идут тесты #4151: прошли 1 из 3", kind: "gates" });
     expect(holdsNag(w.line)).toBe(true);
     expect(lineOf(pr(ended(), { inQueue: true })).line).toBe("Ждёт: очередь слияния, #4151");
   });
@@ -143,7 +143,7 @@ it("plan-live counts the builder under its new task and the PR in check, and rea
   const out = look();
   expect(kinds(out)).toEqual(["", "gates", "builder"]);
   expect(out.busy[MEMORY][0].text).toBe("builder a505439a… since 18:38");
-  expect(out.tasks[FOLD].line).toStartWith("Ждёт: гейты по #4151");
+  expect(out.tasks[FOLD].line).toBe("Идут тесты #4151: прошли 1 из 3");
   expect(out.tasks[FOLD].nag).toBe(false);
   const kept = JSON.parse(readFileSync(join(state, "said.json"), "utf8"));
   expect(Object.values(kept).map((k: any) => k.to)).toEqual([readFileSync(file).length]);

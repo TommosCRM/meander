@@ -219,7 +219,7 @@ const HOOK = join(import.meta.dir, "../../check/a-builder-works-only-the-top-tas
 const FAKE_GH = "#!/usr/bin/env node\n" +
   "const a = process.argv.slice(2), out = (x) => { process.stdout.write(typeof x === 'string' ? x : JSON.stringify(x)); process.exit(0); };\n" +
   "if (a[0] === 'api' && a[1] === 'graphql') { const q = a.find((x) => x.startsWith('query=')).slice(6), repo = {};\n" +
-  "  for (const m of q.matchAll(/p([0-9]+):pullRequest\\(number:([0-9]+)\\)/g)) repo['p' + m[1]] = { number: +m[2], state: 'OPEN', isDraft: false, mergedAt: null, baseRefName: 'main', commits: { nodes: [{ commit: { committedDate: '2026-12-17T10:00:00Z', messageHeadline: 'x', checkSuites: { nodes: [{ checkRuns: { nodes: [{ name: 'check', status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-12-17T10:00:00Z' }] } }] } } }] } };\n" +
+  "  for (const m of q.matchAll(/p([0-9]+):pullRequest\\(number:([0-9]+)\\)/g)) repo['p' + m[1]] = { number: +m[2], state: 'OPEN', isDraft: false, mergedAt: null, baseRefName: 'main', commits: { nodes: [{ commit: { committedDate: '2026-12-17T10:00:00Z', messageHeadline: 'x', checkSuites: { nodes: [{ checkRuns: { nodes: [{ name: 'CI shard 1/1', status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-12-17T10:00:00Z' }] } }] } } }] } };\n" +
   "  out({ data: { repository: repo } }); }\n" +
   "out('[]');\n";
 
@@ -337,18 +337,18 @@ describe("the plan check says OUT OF TURN only by the count of the hook", () => 
 });
 
 describe("busyReasons recognizes GitHub Merge Queue and CI v2 checks", () => {
-  it("marks an open PR busy when in merge queue, or when ciV2 / semanticReview is running or queued", async () => {
+  it("marks an open PR busy when in merge queue, or when its tests or its review run or wait", async () => {
     const { busyReasons } = await import("../../daemon/busy.mjs");
     expect(busyReasons({ ps: [{ n: 3865, state: "OPEN", draft: false, inQueue: true, mergeQueueState: "QUEUED" }] })).toEqual([
       { kind: "gates", pr: 3865, text: "PR #3865 in the merge queue (queued)" },
     ]);
-    expect(busyReasons({ ps: [{ n: 3869, state: "OPEN", draft: false, ciV2: { status: "IN_PROGRESS" } }] })).toEqual([
-      { kind: "gates", pr: 3869, text: "PR #3869 in check (ci-v2 in_progress)" },
+    expect(busyReasons({ ps: [{ n: 3869, state: "OPEN", draft: false, check: { status: "IN_PROGRESS" } }] })).toEqual([
+      { kind: "gates", pr: 3869, text: "PR #3869 in check (tests in_progress)" },
     ]);
-    expect(busyReasons({ ps: [{ n: 3870, state: "OPEN", draft: false, semanticReview: { status: "QUEUED" } }] })).toEqual([
-      { kind: "gates", pr: 3870, text: "PR #3870 in check (semantic-review queued)" },
+    expect(busyReasons({ ps: [{ n: 3870, state: "OPEN", draft: false, review: { status: "QUEUED" } }] })).toEqual([
+      { kind: "gates", pr: 3870, text: "PR #3870 in check (review queued)" },
     ]);
-    expect(busyReasons({ ps: [{ n: 3871, state: "OPEN", draft: false, ciV2: { status: "COMPLETED" }, check: { status: "COMPLETED" } }] })).toEqual([]);
+    expect(busyReasons({ ps: [{ n: 3871, state: "OPEN", draft: false, review: { status: "COMPLETED" }, check: { status: "COMPLETED" } }] })).toEqual([]);
   });
 });
 

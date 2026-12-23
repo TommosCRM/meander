@@ -14,7 +14,7 @@ const OPEN = [20];
 if (a[0] === "api" && a[1] === "graphql") {
   const q = a.find((x) => x.startsWith("query=")).slice(6), repo = {};
   for (const m of q.matchAll(/p([0-9]+):pullRequest\\(number:([0-9]+)\\)/g)) { const n = +m[2], open = OPEN.includes(n);
-    repo["p" + m[1]] = { number: n, state: open ? "OPEN" : "MERGED", isDraft: false, mergedAt: open ? null : "2026-12-16T10:05:00Z", baseRefName: "main", mergeCommit: { oid: "m" + n }, commits: { nodes: [{ commit: { committedDate: "2026-12-16T10:00:00Z", messageHeadline: "x", checkSuites: { nodes: [{ checkRuns: { nodes: [{ name: "check", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }] } }] } } }] } }; }
+    repo["p" + m[1]] = { number: n, state: open ? "OPEN" : "MERGED", isDraft: false, mergedAt: open ? null : "2026-12-16T10:05:00Z", baseRefName: "main", mergeCommit: { oid: "m" + n }, commits: { nodes: [{ commit: { committedDate: "2026-12-16T10:00:00Z", messageHeadline: "x", checkSuites: { nodes: [{ checkRuns: { nodes: [{ name: "CI v2 required verdict", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }, { name: "semantic-review", status: "COMPLETED", conclusion: "SUCCESS", startedAt: "2026-12-16T10:00:00Z" }] } }] } } }] } }; }
   out({ data: { repository: repo } });
 }
 if (a[0] === "api" && /pulls\\?state=open/.test(a[1])) out(OPEN.map((n) => ({ number: n, title: "held " + n, body: "Task: held", draft: false, updated_at: "2026-12-17T12:00:00Z", user: { login: "lead" }, head: { ref: "b" + n }, created_at: "2026-12-17T11:00:00Z" })));

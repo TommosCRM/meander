@@ -83,7 +83,7 @@ try { busy = JSON.parse(fs.readFileSync(PL + "/cores.json", "utf8")).busy3 ?? 10
 // Yuri, 9 Dec 2026 13:59: «Верхняя задача в списке должна работать, и пока она не закончится, других не брать; при явно свободных ядрах — две верхние. Другие можно временно включать, только если первая ждёт моего ввода или ещё чего-то. Первая никогда не ждёт вторую.»
 const byId = new Map(T.map((t) => [t.id, t]));
 const order = (Y.approved || []).map((id) => byId.get(id)).filter((t) => t && t.status !== "done");
-const waitsOnOthers = (t) => (/^(Ждёт:|Фронт:)/.test((((live || {}).tasks || {})[t.id] || {}).line || "")) || ((t.left || []).length > 0 && (t.left || []).every((s) => /^(Ждёт:|Фронт:)/.test(s.trim())));
+const waitsOnOthers = (t) => (/^(Ждёт:|Фронт:|Идут тесты|Идёт ревью)/.test((((live || {}).tasks || {})[t.id] || {}).line || "")) || ((t.left || []).length > 0 && (t.left || []).every((s) => /^(Ждёт:|Фронт:)/.test(s.trim())));
 // Yuri, 14:34: while the cores are free, the next task of the list joins the turn. 17 Dec: the turn is counted here as the hook
 // counts it (the-turn.mjs, the record of busy plan-live wrote), never read from cores.json, which lagged a stopped builder.
 const counted = live.busy && typeof live.busy === "object" ? live.busy : null;

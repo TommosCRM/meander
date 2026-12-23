@@ -40,7 +40,7 @@ const run = (own: any[], by: any[], builder: number | null = null, status = "run
 };
 test("a pr step waits for the gates and says their states", () => {
   const p = { n: 3, merged: false, live: false, draft: false, check: { status: "COMPLETED", conclusion: "SUCCESS" }, review: { status: "IN_PROGRESS" } };
-  expect(run([{ label: "#3", pr: 3, is: "live" }], [p]).line).toBe("Ждёт: гейты по #3 (проверка: прошла, ревью: идёт)");
+  expect(run([{ label: "#3", pr: 3, is: "live" }], [p]).line).toBe("Идёт ревью #3, тесты прошли");
 });
 test("a migration step, Yuri's step and the front's step", () => {
   expect(run([{ label: "m", migration: "20261215090000" }], []).line).toBe("Ждёт: миграция 20261215090000");
@@ -171,7 +171,7 @@ test("with no fresh hand line the line is computed from the builder, the open PR
   // 23 Dec 2026: an ask that begins with another's name waits for that one, not for him.
   expect(go({ asks: ["Тойто: две правки цены"] }).line).toBe("Ждёт: Тойто — две правки цены");
   expect(go({ asks: ["Тойто: две правки цены", "Какой цвет?"] }).line).toBe("Ждёт: Юрий (Какой цвет?)");
-  expect(go({ asks: ["q"], open: [p] }).line).toBe("Ждёт: гейты по #9 (проверка: прошла, ревью: идёт)");
+  expect(go({ asks: ["q"], open: [p] }).line).toBe("Идёт ревью #9, тесты прошли");
   expect(go({ open: [{ ...p, review: { status: "COMPLETED", conclusion: "SUCCESS" } }] }).line).toBe("Ждёт: слияние #9");
   expect(go({ open: [p], builder: Date.parse("2026-12-15T18:02:00Z") }).line).toBe("Сборщик работает с 18:02");
   // The front's step says who works it from the record (17 Dec), not from a fresh hand line.

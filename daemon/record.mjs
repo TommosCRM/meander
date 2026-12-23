@@ -159,7 +159,7 @@ export function scanBuilders(fs, now, ids, windowMs = 180000) {
 }
 
 // ---- 2. «Ждёт» is computed ----
-const gate = r => !r ? 'ещё нет' : r.status === 'IN_PROGRESS' ? 'идёт' : r.status === 'QUEUED' ? 'в очереди' : r.conclusion === 'SUCCESS' ? 'прошла' : r.conclusion === 'FAILURE' ? 'упала' : 'ещё нет'
+const gate = r => !r ? 'ещё нет' : r.conclusion === 'CANCELLED' ? 'отменена' : r.status === 'IN_PROGRESS' ? 'идёт' : r.status === 'QUEUED' ? 'в очереди' : r.conclusion === 'SUCCESS' ? 'прошла' : r.conclusion === 'FAILURE' ? 'упала' : 'ещё нет'
 const hm = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
 
 /** For a running task, the first unproven step decides the line. own: the steps proven; steps: proveSteps' answer, same order.
@@ -168,14 +168,24 @@ const hm = ms => new Date(ms).toLocaleTimeString('en-GB', { timeZone: 'Europe/Lo
 export function computedLine({ builder, open, asks }) {
   if (builder != null) return { line: 'Сборщик работает с ' + hm(builder), kind: 'builder' }
   const p = (open ?? [])[0]
-  if (p) return { line: p.check?.conclusion === 'SUCCESS' && p.review?.conclusion === 'SUCCESS' ? 'Ждёт: слияние #' + p.n : 'Ждёт: гейты по #' + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + gate(p.review) + ')', kind: 'wait' }
+  if (p) return gatesLine(p)
   const all = openAsks(asks), his = all.find(isHisAsk)
   if (his) return { line: 'Ждёт: Юрий (' + askText(his).trim().slice(0, 80) + ')', kind: 'wait' }
   if (all.length) return { line: whomAnAskWaitsFor(all[0]).slice(0, 100), kind: 'wait' }
   return { line: null, kind: 'idle' }
 }
 
-const gatesLine = p => p.inQueue ? 'Ждёт: очередь слияния, #' + p.n : 'Ждёт: гейты по #' + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + gate(p.review) + (inCheck(p).some(([k]) => k === 'ci-v2') ? ', CI: ' + gate(p.ciV2) : '') + ')'
+/** «прошли 2 из 3»: the shards of the tests that passed. */
+export const shardsSaid = r => r?.of > 0 ? ': прошли ' + r.passed + ' из ' + r.of : ''
+/** The line of an open PR from its gates. Tests or a review that run now, with nothing refused, are work (kind «gates»), not a wait. */
+export function gatesLine(p) {
+  if (p.inQueue) return { line: 'Ждёт: очередь слияния, #' + p.n, kind: 'wait' }
+  if (p.check?.conclusion === 'SUCCESS' && p.review?.conclusion === 'SUCCESS') return { line: 'Ждёт: слияние #' + p.n, kind: 'wait' }
+  const refused = [p.check, p.review].some(r => r?.conclusion === 'FAILURE')
+  if (!refused && p.check?.status === 'IN_PROGRESS') return { line: 'Идут тесты #' + p.n + shardsSaid(p.check) + (inCheck(p).some(([k]) => k === 'review') ? '; ревью: ' + gate(p.review) : ''), kind: 'gates' }
+  if (!refused && p.check?.conclusion === 'SUCCESS' && p.review?.status === 'IN_PROGRESS') return { line: 'Идёт ревью #' + p.n + ', тесты прошли', kind: 'gates' }
+  return { line: (refused ? 'Ждёт: починка #' : 'Ждёт: гейты по #') + p.n + ' (проверка: ' + gate(p.check) + ', ревью: ' + (p.review?.conclusion === 'FAILURE' ? 'отказало' : gate(p.review)) + ')', kind: 'wait' }
+}
 
 /** fresh: the hand words of the task are younger than 2 h; open: the task's open PRs; asks: its questions. */
 export function waitLine({ own, steps, by, builder, status, fresh = true, open = [], asks = [] }) {
@@ -188,7 +198,7 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
     if (steps[i].red && working) return { line: working, kind: 'builder' }
     const n = prRef(s.pr).n ?? s.pr
     if (p?.merged) return { line: 'Ждёт: выкладка #' + n + ' на бою', kind: 'wait' }
-    return { line: 'Ждёт: гейты по #' + n + ' (проверка: ' + gate(p?.check) + ', ревью: ' + gate(p?.review) + ')', kind: 'wait' }
+    return gatesLine({ ...p, n })
   }
   if (s.migration) return { line: 'Ждёт: миграция ' + s.migration, kind: 'wait' }
   if (s.mail) return { line: 'Ждёт: письмо от ' + s.mail.from, kind: 'wait' }
@@ -202,7 +212,7 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
   if (w?.why && working) return { line: working, kind: 'builder' }
   // Nobody at the step, but a PR of the task is in check: the task waits for its gates (23 Dec 2026, 18:39, #4151).
   const c = (open ?? []).find(p => p.inQueue || inCheck(p).length)
-  if (w?.why && c) return { line: gatesLine(c), kind: 'wait' }
+  if (w?.why && c) return gatesLine(c)
   if (w?.why) return { line: w.why, kind: 'wait' }
   return computedLine({ builder, open, asks })
 }
@@ -212,6 +222,8 @@ export function waitLine({ own, steps, by, builder, status, fresh = true, open =
 export const movingOf = ({ builder, ps }) => builder != null || (ps ?? []).some(p => p.state === 'OPEN' && !p.draft && (p.check?.status === 'IN_PROGRESS' || p.review?.status === 'IN_PROGRESS'))
 /** A task that does not move has no running step; the first step not done shows a wait («…») when the line says it waits, else none. kind: waitLine's. */
 export function stillMarks(steps, moving, kind) {
+  // The tests or the review of its PR run: the first step not done moves with them.
+  if (moving && kind === 'gates') { const first = steps.find(s => !s.done && !s.aside); if (first && !first.red) { first.runs = true; first.waits = false } }
   if (moving) return steps
   for (const s of steps) s.runs = false
   if (kind === 'wait' || kind === 'front') { const first = steps.find(s => !s.done && !s.red && !s.aside); if (first) first.waits = true }
@@ -219,7 +231,7 @@ export function stillMarks(steps, moving, kind) {
 }
 
 // ---- 5. The nags read the computed state ----
-export const holdsNag = line => /^(Ждёт:|Сборщик работает|Фронт работает)/.test(line ?? '')
+export const holdsNag = line => /^(Ждёт:|Идут тесты|Идёт ревью|Сборщик работает|Фронт работает)/.test(line ?? '')
 /** The plan check's «somebody works it»: the record sees a builder, a gate run or the front, or the line says who works or what is waited for. */
 export const workedNow = lt => !!lt && (lt.working === true || lt.nag === false || /^(Сборщик работает|Фронт работает)/.test(lt.line ?? ''))
 

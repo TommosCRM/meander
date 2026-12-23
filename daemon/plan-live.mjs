@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, mkdirSync, statSync, existsSync, readdirSy
 import { homedir } from 'node:os'
 import { join as joinPath } from 'node:path'
 import { proveSteps, stepKey, readMail, prRef, readPrsKept, isWorker } from './steps.mjs'
-import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, holdsNag, mayClose, markDone, agentTasksOf, saidSince, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
+import { projectDirsOf, movingOf, stillMarks, joinPrs, ownSteps, scanWorkers, briefLineOf, waitLine, shardsSaid, holdsNag, mayClose, markDone, agentTasksOf, saidSince, agentsSince, reopenWhy, reopenLine, markReopened, handFresh, runSince, currentJoined } from './record.mjs'
 import { briefPathsOf, withFolders } from './the-pause.mjs'
 import { busyReasons, gatesOf, stoppedAtOf, subagentParentOf, peerWait, readPeerMail, WORK_PROC } from './busy.mjs'
 import { holdMoves, waitOfTask, theApprovalsAfter, markHold } from './hold.mjs'
@@ -232,7 +232,7 @@ for (const t of live) {
   for (const p of ps) {
     if (p.merged) { if (!p.live) now.push({ text: 'выкладка #' + p.n, since: p.mergedAt }); continue }
     if (p.state !== 'OPEN' || p.draft) continue
-    if (p.check?.status === 'IN_PROGRESS') now.push({ text: 'тесты #' + p.n, since: p.check.startedAt })
+    if (p.check?.status === 'IN_PROGRESS') now.push({ text: 'тесты #' + p.n + shardsSaid(p.check), since: p.check.startedAt })
     else if (p.check?.conclusion === 'FAILURE') waits.push({ text: '#' + p.n + ': тесты красные' })
     else if (p.check?.status === 'QUEUED') waits.push({ text: '#' + p.n + ' ждёт места в проверке тестами' })
     if (p.review?.status === 'IN_PROGRESS') now.push({ text: 'смысловая проверка #' + p.n, since: p.review.startedAt })
