@@ -243,6 +243,7 @@ function fastLoop() {
   const now = Date.now();
   const planChanged = app.readThePlan();
   const questionsChanged = app.readTheQuestions();
+  const shipNowChanged = app.readTheShipNow();
 
   const curCpu = sampleProcStat();
   const busy = 1 - (curCpu.idle - prevCpu.idle) / Math.max(1, curCpu.all - prevCpu.all);
@@ -300,7 +301,7 @@ function fastLoop() {
     lastLeaseFingerprint = leaseFp;
     mergeActiveLeasesIntoBusyJson(now);
   }
-  if (planChanged || questionsChanged || expiredLeases.length || expiredSlots.length) {
+  if (planChanged || questionsChanged || shipNowChanged || expiredLeases.length || expiredSlots.length) {
     app.tell();
     void app.aLook();
   }

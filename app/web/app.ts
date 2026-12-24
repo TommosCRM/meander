@@ -1,5 +1,17 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
 import { LATE_MS, barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
+import { get as getPasskeyAssertion } from "./webauthn";
+
+type ShipNowItem = {
+  id: string;
+  at: string;
+  repo: string;
+  pr: number;
+  sha: string;
+  title: string;
+  reason: string;
+  kind: "ship_now" | "key_proof";
+};
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -79,6 +91,8 @@ type View = {
   answered?: AnsweredQuestion[];
   questionsError?: string;
   awaited?: Record<string, string>;
+  shipNow?: ShipNowItem[];
+  shipNowError?: string;
 };
 type Tab = "queue" | "now" | "servers" | "feed";
 
@@ -117,6 +131,11 @@ const saveFolds = () => {
 };
 const foldsOpen: Record<string, boolean> = loadFolds();
 const root = document.getElementById("app")!;
+const rawShipNowEl = document.getElementById("ship-now");
+const shipNowEl = rawShipNowEl && rawShipNowEl !== root ? rawShipNowEl : null;
+let drawnShipNow = "";
+let shipNowBusy = "";
+let shipNowMsg = "";
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const SPIN = ["◐", "◓", "◑", "◒"];
 const STALE_MS = 60_000;
@@ -499,8 +518,73 @@ const hourOf = (at: string) => new Date(at).toLocaleTimeString("en-GB", { timeZo
 const drawAnswered = (all: AnsweredQuestion[]) =>
   all.map((a) => `<div class="row"><p><span class="dim">${hourOf(a.answeredAt)}</span> ${esc(a.question)}</p><p class="green">${esc(a.words ?? a.answer)}</p></div>`).join("");
 
+function drawShipNow() {
+  if (!shipNowEl) return;
+  const items = view?.shipNow ?? [];
+  const err = view?.shipNowError ?? "";
+  let h = err ? `<p class="error">${esc(err)}</p>` : "";
+  if (shipNowMsg) h += `<p class="error">${esc(shipNowMsg)}</p>`;
+  for (const item of items) {
+    const busy = shipNowBusy === item.id;
+    const isProof = item.kind === "key_proof";
+    const head = isProof ? "Проверка ключа телефона" : `Выпустить сейчас · PR #${item.pr}`;
+    h += `<div class="card ship-now"><div class="card-head"><b>${esc(head)}</b>${isProof ? "" : `<span class="dim mono">${esc(item.sha.slice(0, 9))}</span>`}</div>`;
+    h += `<p><b>${esc(item.title)}</b></p>`;
+    if (isProof) {
+      h += `<p class="whole">${esc(item.reason)}</p><p class="dim">Одноразовая проверка ключа iPhone. Действует 5 минут.</p>`;
+    } else {
+      h += `<p class="dim">Что не прошло ревью:</p><p class="whole">${esc(item.reason)}</p>`;
+      h += `<p class="dim">Тесты, типы и сборка остаются обязательными. Действует 2 часа только для этой версии.</p>`;
+    }
+    h += `<div class="acts"><button class="primary" data-ship-act="sign" data-id="${esc(item.id)}"${busy ? " disabled" : ""}>${busy ? "Подпись FaceID…" : isProof ? "Подтвердить ключ" : "Выпустить сейчас"}</button><button class="act" data-ship-act="cancel" data-id="${esc(item.id)}"${busy ? " disabled" : ""}>Не выпускать</button></div></div>`;
+  }
+  if (h !== drawnShipNow) {
+    drawnShipNow = h;
+    shipNowEl.innerHTML = h;
+  }
+}
+
+if (shipNowEl) shipNowEl.onclick = async (e) => {
+  const b = (e.target as HTMLElement).closest("button[data-ship-act]") as HTMLButtonElement | null;
+  if (!b || shipNowBusy) return;
+  const act = b.dataset.shipAct;
+  const id = b.dataset.id;
+  if (!id) return;
+  shipNowMsg = "";
+  shipNowBusy = id;
+  drawShipNow();
+  try {
+    if (act === "cancel") {
+      const r = await fetch("/api/ship-now/cancel", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) });
+      if (r.status === 401) { location.replace("/signin"); return; }
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) shipNowMsg = "Не отменено: " + (j.error ?? r.status);
+    } else if (act === "sign") {
+      const r1 = await fetch("/api/ship-now/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) });
+      if (r1.status === 401) { location.replace("/signin"); return; }
+      const d1 = await r1.json().catch(() => ({}));
+      if (!r1.ok || !d1.options) {
+        shipNowMsg = "Не начато: " + (d1.error ?? r1.status);
+        return;
+      }
+      const assertion = await getPasskeyAssertion(d1.options);
+      const r2 = await fetch("/api/ship-now/verify", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, response: assertion }) });
+      if (r2.status === 401) { location.replace("/signin"); return; }
+      const d2 = await r2.json().catch(() => ({}));
+      if (!r2.ok) shipNowMsg = "Не подписано: " + (d2.error ?? r2.status);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    shipNowMsg = /cancel|abort|NotAllowed/i.test(msg) ? "Подпись отменена." : "Ошибка подписи: " + msg.slice(0, 140);
+  } finally {
+    shipNowBusy = "";
+    drawShipNow();
+  }
+};
+
 function draw() {
   if (!view) return;
+  drawShipNow();
   drawQuestion();
   const v = view, w = v.words;
   const now = Date.now();

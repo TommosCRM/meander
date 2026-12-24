@@ -27,6 +27,44 @@ import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
 import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed, theLineOf } from "../../daemon/questions.mjs";
+import { SHIP_NOW_FILE, buildShipNowPayload, changeShipNow, isShipNowEntry, readShipNow, shipNowChallenge } from "../../daemon/ship-now.mjs";
+
+export type ShipNowPayload = {
+  v: 1;
+  action: "ship_now" | "ship_now_key_proof";
+  repo: string;
+  pr: number;
+  sha: string;
+  issued_at: number;
+  expires_at: number;
+};
+
+export type ShipNowProof = {
+  v: 1;
+  payload: ShipNowPayload;
+  assertion: {
+    id: string;
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+  };
+};
+
+export type ShipNowEntry = {
+  id: string;
+  at: string;
+  repo: string;
+  pr: number;
+  sha: string;
+  title: string;
+  reason: string;
+  kind: "ship_now" | "key_proof";
+  state: "open" | "signed" | "cancelled" | "withdrawn";
+  proof: ShipNowProof | null;
+  signedAt: string | null;
+};
+
+export type ShipNowView = Pick<ShipNowEntry, "id" | "at" | "repo" | "pr" | "sha" | "title" | "reason" | "kind">;
 
 export type Config = {
   planDir: string;
@@ -68,6 +106,9 @@ export type ViewV2 = {
   questionsError: string;
   /** The tasks where he pressed «Задать вопрос» and no question came yet: the moment of the press, by the task's id. */
   awaited: Record<string, string>;
+  /** Open hardware-Passkey «Выпустить сейчас» / key-proof requests waiting on the phone. */
+  shipNow: ShipNowView[];
+  shipNowError: string;
 };
 
 const ANSWERED_MS = 24 * 3600_000;
@@ -78,6 +119,7 @@ const KEEP_HIS_ANSWER = join(import.meta.dir, "../../daemon/keep-his-answer.py")
 
 const COOKIE = "plan_session";
 const CHALLENGE = "plan_challenge";
+const SHIP_NOW_CHALLENGE = "plan_ship_now_challenge";
 const PRESSES = ["approve", "drop", "works", "pause", "start", "up", "down", "decline", "restore"] as const;
 
 export function cookieOf(req: Request, name: string): string | null {
@@ -134,6 +176,7 @@ export function theApp(cfg: Config) {
 
   const TASKS = join(cfg.planDir, "tasks.json");
   const QUESTIONS = join(cfg.planDir, "questions.json");
+  const SHIP_NOW = join(cfg.planDir, SHIP_NOW_FILE);
   const APPROVALS = join(cfg.planDir, cfg.approvalsFile);
   const CORES = join(cfg.planDir, "cores.json");
   const ORACLE = join(cfg.planDir, "oracle.json");
@@ -155,12 +198,15 @@ export function theApp(cfg: Config) {
     answered: [],
     questionsError: "",
     awaited: JSON.parse(db.getMeta("awaited") ?? "{}"),
+    shipNow: [],
+    shipNowError: "",
   };
 
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const eventClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
   const rule = new ThePushRule();
   const challenges = new Map<string, { challenge: string; until: number; join?: string }>();
+  const shipNowChallenges = new Map<string, { id: string; payload: ShipNowPayload; challenge: string; until: number }>();
   let seen = "";
   let pending: ReturnType<typeof setTimeout> | null = null;
   let lastPlanViolations: PlanViolation[] = [];
@@ -365,6 +411,210 @@ export function theApp(cfg: Config) {
       view.questionsError = "Вопросы не прочитаны: " + String(e).slice(0, 140);
     }
     return theView() !== was;
+  }
+
+  /** Reads ship-now.json, updates open Passkey requests on the phone, and sends one push per new open request. */
+  function readTheShipNow(): boolean {
+    const theView = () => JSON.stringify([view.shipNow, view.shipNowError]);
+    const was = theView();
+    try {
+      const all = readShipNow(SHIP_NOW) as ShipNowEntry[];
+      const good = all.filter(isShipNowEntry);
+      const open = good.filter((e) => e.state === "open").sort((a, b) => a.at.localeCompare(b.at));
+      const odd = all.length - good.length;
+      view.shipNowError = odd ? `Выпустить сейчас: ${odd} записей не по формату, не показано` : "";
+      view.shipNow = open.map(({ id, at, repo, pr, sha, title, reason, kind }) => ({ id, at, repo, pr, sha, title, reason, kind }));
+
+      const pushed = new Set<string>(JSON.parse(db.getMeta("ship_now_pushed") ?? "[]"));
+      const fresh = view.shipNow.filter((e) => !pushed.has(e.id));
+      if (fresh.length) {
+        db.setMeta("ship_now_pushed", JSON.stringify([...all.map((e) => e.id).filter((id) => pushed.has(id)), ...fresh.map((e) => e.id)]));
+        for (const e of fresh) {
+          const title = e.kind === "key_proof" ? "Проверка ключа телефона" : `Выпустить сейчас: PR #${e.pr}`;
+          void cfg.send?.({ title, body: e.title, lines: [e.reason.slice(0, 200)], url: "/", tag: e.id }).catch((err) => console.error("[push] not sent:", String(err).slice(0, 160)));
+        }
+      }
+    } catch (e) {
+      view.shipNowError = "Выпустить сейчас не прочитано: " + String(e).slice(0, 140);
+    }
+    return theView() !== was;
+  }
+
+  /** Strict phone-session check for hardware-Passkey routes: Agent Bearer token ALWAYS gets 403. */
+  function requirePhoneSession(req: Request): Response | null {
+    if (req.headers.has("authorization")) return json({ error: "Только телефон владельца." }, { status: 403 });
+    if (!store.aSessionHolds(cookieOf(req, COOKIE), now())) return json({ error: "Нужен вход." }, { status: 401 });
+    if (!sameOrigin(req)) return json({ error: "Не тот запрос." }, { status: 403 });
+    return null;
+  }
+
+  async function shipNowRoute(req: Request, path: string): Promise<Response> {
+    const deny = requirePhoneSession(req);
+    if (deny) return deny;
+    const t = now();
+    for (const [k, c] of shipNowChallenges) if (c.until < t) shipNowChallenges.delete(k);
+
+    if (path === "/api/ship-now/options") {
+      const b = await body<{ id?: unknown }>(req);
+      if (typeof b?.id !== "string" || !/^sn-[0-9a-f]{8}$/.test(b.id)) return json({ error: "Неверный запрос." }, { status: 400 });
+      let all: ShipNowEntry[];
+      try { all = readShipNow(SHIP_NOW) as ShipNowEntry[]; } catch (e) { return json({ error: String(e).slice(0, 160) }, { status: 503 }); }
+      const entry = all.find((x) => x?.id === b.id);
+      if (!entry || !isShipNowEntry(entry)) return json({ error: "Запрос не найден." }, { status: 404 });
+      if (entry.state !== "open") return json({ error: `Запрос уже закрыт (${entry.state}).` }, { status: 409 });
+      const s = store.read();
+      if (!s.passkeys.length) return json({ error: "На телефоне нет Passkey." }, { status: 400 });
+
+      const payload = buildShipNowPayload(entry, t) as ShipNowPayload;
+      const challenge = shipNowChallenge(payload);
+      const key = crypto.randomUUID();
+      shipNowChallenges.set(key, { id: entry.id, payload, challenge, until: t + 300_000 });
+      return json(
+        {
+          payload,
+          options: {
+            challenge,
+            rpId: cfg.rpID,
+            timeout: 60_000,
+            userVerification: "required",
+            allowCredentials: s.passkeys.map((p) => ({ id: p.id, transports: p.transports })),
+          },
+        },
+        { headers: { "set-cookie": aCookie(SHIP_NOW_CHALLENGE, key, 300) } },
+      );
+    }
+
+    if (path === "/api/ship-now/verify") {
+      const k = cookieOf(req, SHIP_NOW_CHALLENGE);
+      const c = k ? shipNowChallenges.get(k) : undefined;
+      if (k) shipNowChallenges.delete(k);
+      const clearCookie = { "set-cookie": aCookie(SHIP_NOW_CHALLENGE, "", 0) };
+      if (!c || c.until < t) return json({ error: "Запрос подписи истёк. Нажмите ещё раз." }, { status: 400, headers: clearCookie });
+
+      const b = await body<{
+        id?: unknown;
+        response?: {
+          id?: unknown;
+          response?: { clientDataJSON?: unknown; authenticatorData?: unknown; signature?: unknown };
+        };
+      }>(req);
+      const resp = b?.response;
+      if (
+        typeof b?.id !== "string" ||
+        b.id !== c.id ||
+        !resp ||
+        typeof resp.id !== "string" ||
+        typeof resp.response?.clientDataJSON !== "string" ||
+        typeof resp.response?.authenticatorData !== "string" ||
+        typeof resp.response?.signature !== "string"
+      ) {
+        return json({ error: "Неверный ответ ключа." }, { status: 400, headers: clearCookie });
+      }
+
+      const s = store.read();
+      const key = s.passkeys.find((p) => p.id === resp.id);
+      if (!key) return json({ error: "Неизвестный ключ." }, { status: 400, headers: clearCookie });
+
+      let verified;
+      try {
+        verified = await verifyAuthenticationResponse({
+          response: resp as never,
+          expectedChallenge: c.challenge,
+          expectedOrigin: cfg.origin,
+          expectedRPID: cfg.rpID,
+          requireUserVerification: true,
+          credential: {
+            id: key.id,
+            publicKey: new Uint8Array(Buffer.from(key.publicKey, "base64url")),
+            counter: key.counter,
+            transports: key.transports as never,
+          },
+        });
+      } catch (e) {
+        return json({ error: "Подпись не принята: " + String(e).slice(0, 140) }, { status: 400, headers: clearCookie });
+      }
+      if (!verified.verified) return json({ error: "Подпись не прошла проверку." }, { status: 400, headers: clearCookie });
+
+      const proof: ShipNowProof = {
+        v: 1,
+        payload: c.payload,
+        assertion: {
+          id: resp.id,
+          clientDataJSON: resp.response.clientDataJSON,
+          authenticatorData: resp.response.authenticatorData,
+          signature: resp.response.signature,
+        },
+      };
+
+      let done: { entry?: ShipNowEntry; error?: string; status?: number };
+      try {
+        done = changeShipNow(SHIP_NOW, (all: ShipNowEntry[]) => {
+          const entry = all.find((x) => x?.id === c.id);
+          if (!entry || !isShipNowEntry(entry)) return { error: "Запрос не найден.", status: 404 };
+          if (entry.state !== "open") return { error: `Запрос уже закрыт (${entry.state}).`, status: 409 };
+          if (entry.repo !== c.payload.repo || entry.pr !== c.payload.pr || entry.sha !== c.payload.sha) {
+            return { error: "Запрос изменился во время подписи.", status: 409 };
+          }
+          entry.state = "signed";
+          entry.signedAt = new Date(t).toISOString();
+          entry.proof = proof;
+          return { entry };
+        });
+      } catch (e) {
+        return json({ error: String(e instanceof Error ? e.message : e).slice(0, 160) }, { status: 503, headers: clearCookie });
+      }
+      if (!done.entry) {
+        if (readTheShipNow()) tell();
+        return json({ error: done.error }, { status: done.status, headers: clearCookie });
+      }
+
+      store.change((x) => {
+        const p = x.passkeys.find((q) => q.id === key.id);
+        if (p) p.counter = verified.authenticationInfo.newCounter;
+      });
+      const label = done.entry.kind === "key_proof" ? "Проверка ключа телефона" : `PR #${done.entry.pr} (${done.entry.sha.slice(0, 9)})`;
+      emitEvent({
+        kind: "ship_now_signed",
+        actor: cfg.who.owner,
+        summary: `${cfg.who.owner} подписал «Выпустить сейчас»: ${label}`,
+        data: { id: done.entry.id, kind: done.entry.kind, pr: done.entry.pr, sha: done.entry.sha, expires_at: c.payload.expires_at },
+      });
+      readTheShipNow();
+      tell();
+      return json({ ok: true, proof }, { headers: clearCookie });
+    }
+
+    if (path === "/api/ship-now/cancel") {
+      const b = await body<{ id?: unknown }>(req);
+      if (typeof b?.id !== "string" || !/^sn-[0-9a-f]{8}$/.test(b.id)) return json({ error: "Неверный запрос." }, { status: 400 });
+      let done: { entry?: ShipNowEntry; error?: string; status?: number };
+      try {
+        done = changeShipNow(SHIP_NOW, (all: ShipNowEntry[]) => {
+          const entry = all.find((x) => x?.id === b.id);
+          if (!entry || !isShipNowEntry(entry)) return { error: "Запрос не найден.", status: 404 };
+          if (entry.state !== "open") return { error: `Запрос уже закрыт (${entry.state}).`, status: 409 };
+          entry.state = "cancelled";
+          return { entry };
+        });
+      } catch (e) {
+        return json({ error: String(e instanceof Error ? e.message : e).slice(0, 160) }, { status: 503 });
+      }
+      if (!done.entry) {
+        if (readTheShipNow()) tell();
+        return json({ error: done.error }, { status: done.status });
+      }
+      emitEvent({
+        kind: "ship_now_cancelled",
+        actor: cfg.who.owner,
+        summary: `${cfg.who.owner} отклонил «Выпустить сейчас»: ${done.entry.kind === "key_proof" ? "key_proof" : `PR #${done.entry.pr}`}`,
+        data: { id: done.entry.id, pr: done.entry.pr },
+      });
+      readTheShipNow();
+      tell();
+      return json({ ok: true });
+    }
+
+    return json({ error: "Нет такого адреса." }, { status: 404 });
   }
 
   async function answer(req: Request): Promise<Response> {
@@ -648,6 +898,10 @@ export function theApp(cfg: Config) {
       return answer(req);
     }
 
+    if ((path === "/api/ship-now/options" || path === "/api/ship-now/verify" || path === "/api/ship-now/cancel") && req.method === "POST") {
+      return shipNowRoute(req, path);
+    }
+
     // The gate: every other route needs a valid browser session OR bearer token.
     if (!isAuthed(req)) {
       if (req.method === "GET" && (path === "/" || path === "/index.html")) return Response.redirect(cfg.origin + "/signin", 302);
@@ -730,5 +984,5 @@ export function theApp(cfg: Config) {
     return json({ error: "Нет такого адреса." }, { status: 404 });
   }
 
-  return { fetch, view, store, db, readThePlan, readTheQuestions, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
+  return { fetch, view, store, db, readThePlan, readTheQuestions, readTheShipNow, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
 }
