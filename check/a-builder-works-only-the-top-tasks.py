@@ -4,7 +4,7 @@ A builder works only in the turn of Yura's order (Yura, 9 Dec 2026 13:59; 15 Dec
 «ты должен форсировать распараллеливание задач вверху. Первые две (даже одна) - это правильный выбор если параллеливание
 работает и дает прирост. А если нет, то ниже.»).
 
-A PreToolUse hook of Agent (and Task). Every builder's brief names its task in a line «task: <id>» (the id in
+A PreToolUse hook of Agent (and Task) and SendMessage. Every builder's brief names its task in a line «task: <id>» (the id in
 inbox/plan/tasks.json). The rule itself is daemon/the-turn.mjs, the one the CPU guard reads too; this hook reads the plan and
 the load and asks it:
   - the order is yuri.json «approved», minus «paused», minus done;
@@ -16,12 +16,16 @@ the load and asks it:
   - a builder is allowed for the first task that does not pass the turn on, and for a task above it while Meander's governor
     reads no pressure (busy3 under 80%, PSI, the RAM floor); the 1-minute load, under 70% of the cores, is read only when the
     governor does not answer; a task below it gets none. No fixed limit of two.
+A message (SendMessage) to a builder wakes it, so it goes by the same rule and names its task the same way (24 Dec 2026, 06:16:
+eight builders of lower tasks were woken past the hook); one that begins «stop: <id>» passes, and so does one to another session.
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
 On its own error the hook refuses and says why (fail-closed): a builder that skips the order is what Yura forbade.
 """
 import json, os, re, shutil, subprocess, sys, urllib.request
 
 PLAN = os.environ.get("MEANDER_PLAN", "/home/claude/projects/the-crm/inbox/plan")
+BUILDER = re.compile(r"^a[0-9a-f]{16}$")  # the id of a builder that this session started
+STOP = re.compile(r"\s*stop:\s*[A-Za-z0-9_-]+")
 READ_ONLY = {"Explore", "Plan", "claude-code-guide", "reviewer", "statusline-setup"}
 RULE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "daemon", "the-turn.mjs")
 MEANDER_URL = os.environ.get("MEANDER_URL", "http://127.0.0.1:9350").rstrip("/")
@@ -73,12 +77,21 @@ def deny(why):
 def main():
     try:
         e = json.load(sys.stdin)
-        if e.get("tool_name") not in ("Agent", "Task"):
+        tool, ti = e.get("tool_name"), e.get("tool_input") or {}
+        if tool == "SendMessage":
+            words = ti.get("message") if isinstance(ti.get("message"), str) else ""
+            if not BUILDER.match(str(ti.get("to") or "")) or STOP.match(words):
+                sys.exit(0)
+        elif tool in ("Agent", "Task"):
+            if ti.get("subagent_type") in READ_ONLY:
+                sys.exit(0)
+            words = ti.get("prompt") or ""
+        else:
             sys.exit(0)
-        ti = e.get("tool_input") or {}
-        if ti.get("subagent_type") in READ_ONLY:
-            sys.exit(0)
-        m = re.search(r"^\s*task:\s*([A-Za-z0-9_-]+)", ti.get("prompt") or "", re.M)
+        m = re.search(r"^\s*task:\s*([A-Za-z0-9_-]+)", words, re.M)
+        if not m and tool == "SendMessage":
+            deny("A message to a builder begins with «task: <id>» (the id in inbox/plan/tasks.json), for it wakes the builder; "
+                 "one that stops it begins with «stop: <id>».")
         if not m:
             deny("A builder's brief names its task in a line «task: <id>» (the id in inbox/plan/tasks.json). "
                  "Yura's rule: the top task of his order gets the builders; a lower one only when every task above it "
