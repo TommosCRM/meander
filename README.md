@@ -219,6 +219,9 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   pause goes to the group `tommos-oracle-run` at the guard's next look. A wrapper that fell back to this box is heavy, and the
   pause holds it; the log says when one that was freed goes back (23 Dec 2026: a paused task's wrapper stood frozen for 16 minutes and
   kept one of the three slots; Oracle had refused it before the freeze, so freed, it fell back at once).
+- The Meta stand's runner (`tommos-the-stands-runner-pass` / `the-stands-own-runner`, all it started including its vitest tool call,
+  the shell that only waits for it and the reader of its output) is never frozen and is not counted as heavy work; one that stands
+  in a pause goes to the group `tommos-stand-runner` at the guard's next look (TOM-29).
 - A review before a push (`scripts/review-before-push`, all it runs, the shell that only waits for it) of a task in the turn is never
   frozen; one that stands in a pause goes to the group `tommos-review`. Its task is the one of its worktree, or of the worktree that stands
   on the commit it reads: a worktree no task names has none. A review with no task is held only while the CPU is over its limit

@@ -632,6 +632,11 @@ const SHELL = /^-?(sh|bash|dash|zsh|timeout|env|nice|ionice|setsid|stdbuf)$/;
 // What carries a run to Oracle or reads its output: next to no core, though its text may name «vitest».
 const LIGHT = /^(ssh|rsync|tar|tail|head|grep|egrep|sed|awk|tee|cat)$/;
 const isOracleRun = (argv: string[]) => nameOf(argv[0]) === "oracle-run" || (SHELL.test(nameOf(argv[0])) && nameOf(argv[1]) === "oracle-run");
+const STAND_RUNNER = /^(tommos-the-stands-runner-pass|the-stands-own-runner)$/;
+const isStandsRunner = (argv: string[]) => {
+  const by = nameOf(argv[0]);
+  return STAND_RUNNER.test(by) || ((SHELL.test(by) || by === "node") && STAND_RUNNER.test(nameOf(argv[1])));
+};
 // The folder of review-before-push: the gates' programs and the copies it reads.
 const REVIEW_HOME = /\/the-crm-review-before-push[^/]*\/(gates|state)\//;
 const isReview = (p: Proc, proc: string) => {
@@ -689,6 +694,17 @@ export function oracleRuns(proc = "/proc", box = theBox(proc)): Set<number> {
   const wrappers = [...box.all.values()].filter((p) => isOracleRun(p.argv) && !isOracleRun(box.all.get(p.parent)?.argv ?? []));
   const fellBack = new Set(wrappers.filter((w) => treeOf(w, box).some(works)));
   return withTheirShells(wrappers.filter((w) => !fellBack.has(w)), box, (p) => works(p) || fellBack.has(p));
+}
+
+/**
+ * The processes of the Meta stand's runner (`tommos-the-stands-runner-pass` / `the-stands-own-runner`): the runner, all it
+ * started (including its vitest tool call and model subprocesses), the shells that only wait for it and the readers of its output.
+ * No pause holds them, so Meta's review stand keeps answering mails and messages while builders saturate the box.
+ */
+export function standRuns(proc = "/proc", box = theBox(proc)): Set<number> {
+  const runners = new Set([...box.all.values()].filter((p) => isStandsRunner(p.argv)));
+  const inOne = (p: Proc | undefined): boolean => !!p && (runners.has(p) || inOne(box.all.get(p.parent)));
+  return withTheirShells([...runners].filter((r) => !inOne(box.all.get(r.parent))), box, works);
 }
 
 /** Each process of a review-before-push (the review, all it runs, the shell that only waits for it) with the task of the review; null: no task found. */
@@ -751,13 +767,17 @@ export function wentBack(freed: Set<number>, fresh: number[], runs: Set<number>)
   return back;
 }
 
-/** The heavy processes of this box, each with its task. What oracle-run sent away is none of them (runs). */
-export function scanHeavyProcessesForTask(ownedTaskFn: (p: ProcessFacts) => string | null, proc = "/proc", runs = oracleRuns(proc)): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
+/** The heavy processes of this box, each with its task. What oracle-run sent away and the stand's own runner are none of them. */
+export function scanHeavyProcessesForTask(ownedTaskFn: (p: ProcessFacts) => string | null, proc = "/proc", exempt?: Set<number>): Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> {
+  const skip = exempt ?? (() => {
+    const box = theBox(proc);
+    return new Set([...oracleRuns(proc, box), ...standRuns(proc, box)]);
+  })();
   const out: Array<{ pid: number; cwd: string; cmd: string; task: string | null; pids: number[] }> = [];
   let entries: string[] = [];
   try { entries = readdirSync(proc); } catch { return out; }
   for (const p of entries) {
-    if (!/^[0-9]+$/.test(p) || runs.has(Number(p))) continue;
+    if (!/^[0-9]+$/.test(p) || skip.has(Number(p))) continue;
     try {
       if (!isHeavy(readFileSync(`${proc}/${p}/cmdline`, "utf8").replace(/\0/g, " "))) continue;
       const st = readFileSync(`${proc}/${p}/status`, "utf8");
