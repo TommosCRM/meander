@@ -10,5 +10,6 @@ approvals.json
 cores.json
 presses.jsonl
 questions.json
+ship-now.json
 meander.config.json
 *.log

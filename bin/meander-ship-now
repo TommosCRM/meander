@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// CLI for hardware-Passkey-signed «Выпустить сейчас» requests on the owner's phone.
+//   meander-ship-now ask --pr <N> --sha <40-hex> --title "<title>" --reason "<what failed review>" [--repo TommosCRM/tommos]
+//   meander-ship-now key-proof [--repo TommosCRM/tommos]
+//   meander-ship-now show <id>
+//   meander-ship-now list
+//   meander-ship-now withdraw <id>
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import {
+  DEFAULT_REPO,
+  SHIP_NOW_FILE,
+  aShipNowRequest,
+  changeShipNow,
+  formatShipNowComment,
+  isShipNowEntry,
+  readShipNow,
+} from '../daemon/ship-now.mjs'
+
+const stop = why => { console.error('meander-ship-now: ' + why); process.exit(1) }
+const planDir = process.env.PLAN_DIR ?? JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? join(homedir(), '.config/meander/config.json'), 'utf8')).planDir
+const FILE = join(planDir, SHIP_NOW_FILE)
+const args = process.argv.slice(2)
+const cmd = args[0]
+
+function parseFlags(argv) {
+  const out = {}
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (!a.startsWith('--')) stop('лишний аргумент: ' + a)
+    const key = a.slice(2)
+    const val = argv[++i]
+    if (val === undefined) stop('нет значения для --' + key)
+    out[key] = val
+  }
+  return out
+}
+
+try {
+  if (cmd === 'ask') {
+    const f = parseFlags(args.slice(1))
+    const pr = Number(f.pr)
+    if (!Number.isInteger(pr) || pr <= 0) stop('нужен положительный номер --pr')
+    if (!/^[0-9a-f]{40}$/i.test(String(f.sha ?? ''))) stop('нужен 40-символьный hex --sha')
+    if (!String(f.title ?? '').trim()) stop('нужен --title')
+    if (!String(f.reason ?? '').trim()) stop('нужна причина --reason (что не прошло ревью)')
+    const fresh = aShipNowRequest({
+      repo: f.repo ?? DEFAULT_REPO,
+      pr,
+      sha: String(f.sha).toLowerCase(),
+      title: f.title,
+      reason: f.reason,
+      kind: 'ship_now',
+    }, Date.now())
+    changeShipNow(FILE, all => { all.push(fresh) })
+    console.log(fresh.id)
+  } else if (cmd === 'key-proof') {
+    const f = parseFlags(args.slice(1))
+    const fresh = aShipNowRequest({
+      repo: f.repo ?? DEFAULT_REPO,
+      pr: 0,
+      sha: '0000000000000000000000000000000000000000',
+      title: 'Проверка ключа телефона для «Выпустить сейчас»',
+      reason: 'Нажмите один раз на iPhone, чтобы подтвердить владение Passkey перед закреплением публичного ключа в main.',
+      kind: 'key_proof',
+    }, Date.now())
+    changeShipNow(FILE, all => { all.push(fresh) })
+    console.log(fresh.id)
+  } else if (cmd === 'show') {
+    const id = args[1]
+    if (!id) stop('укажите <id>')
+    const e = readShipNow(FILE).find(x => x?.id === id)
+    if (!e || !isShipNowEntry(e)) stop('нет такого запроса: ' + id)
+    if (e.state !== 'signed' || !e.proof) stop('ещё не подписано: ' + id + ' (' + e.state + ')')
+    console.log(formatShipNowComment(e))
+  } else if (cmd === 'list') {
+    const all = readShipNow(FILE).filter(isShipNowEntry)
+    if (!all.length) {
+      console.log('запросов нет')
+    } else {
+      for (const e of all) {
+        const label = e.kind === 'key_proof' ? 'key-proof' : `PR #${e.pr} ${e.sha.slice(0, 9)}`
+        console.log(`${e.id}  ${e.state}  ${label}  ${e.title}`)
+      }
+    }
+  } else if (cmd === 'withdraw') {
+    const id = args[1]
+    if (!id) stop('укажите <id>')
+    const why = changeShipNow(FILE, all => {
+      const e = all.find(x => x?.id === id)
+      if (!e) return 'нет такого запроса: ' + id
+      if (e.state === 'withdrawn') return null
+      if (e.state === 'signed') return 'уже подписано: ' + id
+      e.state = 'withdrawn'
+      return null
+    })
+    if (why) stop(why)
+    console.log('снят: ' + id)
+  } else {
+    stop('использование: meander-ship-now ask --pr N --sha <40hex> --title "..." --reason "..." [--repo owner/name] | key-proof | show <id> | list | withdraw <id>')
+  }
+} catch (e) {
+  stop(String(e?.message ?? e))
+}
