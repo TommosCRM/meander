@@ -16,6 +16,7 @@ The plan lives in a folder of plain files that Meander reads and writes:
 | `cores.json` | the CPU guard (`governorLoop` of `app/src/main.ts`; `daemon/the-cores.mjs` is the old one and does not run) | how busy the CPU is, and which task it paused |
 | `presses.jsonl` | the app | one line `{at, text}` for each press that speaks to the lead |
 | `questions.json` | a question: `bin/meander-ask`; its answer: the app | the lead's questions for the owner, with their answers (below) |
+| `places.json` | the hook of builders, `bin/meander-place` | who holds the three places of work, and the proof that freed each (below) |
 
 None of these files is in this repository.
 
@@ -264,6 +265,12 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 `python3 /home/claude/projects/meander/check/a-builder-works-only-the-top-tasks.py`. `MEANDER_PLAN`, `MEANDER_LOAD` and
 `MEANDER_CORES` override the plan's folder, the load and the cores for one run; `app/test/fixtures/the-turn` is a plan where
 the top task works and the lower one is refused.
+
+At most three tasks are in work (24 Dec 2026). After the turn the same hook asks `daemon/places.mjs`: a builder of a fourth task is
+refused, with the names of the three. `bin/meander-place` shows them. A place is freed by a proof (who looked, where, what was seen,
+the picture or the log; never by its builder) or by the id of the owner's own words. A task that waits holds no place while its question
+is open in `questions.json`, or until the day named with a person. A critical defect of production pushes out the lowest of the three.
+A peer session starts no builder through the hook: the lead writes its place with `--take <task> --who <session>`.
 
 Its tests: `cd app && bun test`.
 

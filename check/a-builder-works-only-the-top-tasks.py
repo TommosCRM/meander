@@ -16,6 +16,8 @@ the load and asks it:
   - a builder is allowed for the first task that does not pass the turn on, and for a task above it while Meander's governor
     reads no pressure (busy3 under 80%, PSI, the RAM floor); the 1-minute load, under 70% of the cores, is read only when the
     governor does not answer; a task below it gets none. No fixed limit of two.
+After the turn comes the limit (24 Dec 2026, 16:38): at most three tasks are in work. daemon/places.mjs holds it; a builder of a fourth
+task is refused until one of the three is proved on his screen (bin/meander-place).
 A message (SendMessage) to a builder wakes it, so it goes by the same rule and names its task the same way (24 Dec 2026, 06:16:
 eight builders of lower tasks were woken past the hook); one that begins «stop: <id>» passes, and so does one to a builder that the record of busy holds at work on that task, or to another session.
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
@@ -28,6 +30,7 @@ PLAN = os.environ.get("MEANDER_PLAN", "/home/claude/projects/the-crm/inbox/plan"
 BUILDER = re.compile(r"^a[0-9a-f]{16}$")  # the id of a builder that this session started
 STOP = re.compile(r"\s*stop:\s*[A-Za-z0-9_-]+")
 READ_ONLY = {"Explore", "Plan", "claude-code-guide", "reviewer", "statusline-setup"}
+PLACE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "bin", "meander-place")
 RULE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "daemon", "the-turn.mjs")
 MEANDER_URL = os.environ.get("MEANDER_URL", "http://127.0.0.1:9350").rstrip("/")
 TOKEN_CANDIDATES = (
@@ -131,6 +134,10 @@ def main():
             raise RuntimeError(f"the rule {RULE} exited {done.returncode}: {done.stderr.strip()[:300]}")
         verdict = json.loads(done.stdout)
         if verdict.get("ok") is True:
+            got = subprocess.run([node, PLACE, "--take", m.group(1), "--who", "a builder of the lead"], capture_output=True, text=True,
+                                 timeout=20, env={**os.environ, "MEANDER_PLAN": PLAN})
+            if got.returncode != 0:
+                deny(got.stderr.strip()[:1500] or "The places of work could not be read; no builder starts until they are.")
             sys.exit(0)
         deny(verdict.get("why") or "The rule of the turn refused, with no reason.")
     except SystemExit:
