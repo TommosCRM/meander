@@ -8,6 +8,7 @@
  *   - 15s: top Hetzner memory/swap hogs scan
  *   - 15s: GitHub/record live sync via repo's own daemon/plan-live.mjs (25s timeout)
  *   - 60s: PR merge conflict check via GitHub GraphQL (explicit facts honesty)
+ *   - 120s: `TommosCRM/gates` open PRs missing owner `APPROVED` review (`gh pr list`)
  *
  * Secrets (state.json passkeys/sessions/push, vapid.json, agent.token) stay in app/secrets/ (0700/0600).
  * SQLite database (meander.sqlite, WAL) lives in C.stateDir (~/.local/state/meander) alongside busy.json/where.json.
@@ -28,6 +29,7 @@ import {
   sendTelegramAlert, stopProcessGroup, theRunsWorked, type GuardianState, type RunsBook,
 } from "./memory-guardian";
 import type { APush } from "./push-rule";
+import { GATES_POLL_MS, GATES_REPO } from "./gates-prs";
 import { theTurn } from "../../daemon/the-turn.mjs";
 import { looseProcs, movesOf, ownerOf, placesOf, whereOf, worktreesOf } from "../../daemon/the-pause.mjs";
 
@@ -109,12 +111,15 @@ app = theApp({
   vapidPublic: vapid.publicKey,
   repo: C.repo,
   wordsDir: theWordsDir(C, process.env),
+  gatesRepo: process.env.MEANDER_GATES_REPO ?? GATES_REPO,
+  gatesApproverLogin: process.env.MEANDER_APPROVER_LOGIN,
 });
 
 // ---- Initial state import ----
 app.readThePlan();
 app.readTheCores();
 app.readTheQuestions();
+app.readTheShipNow();
 app.emitEvent({ kind: "daemon_start", host: "hetzner", actor: "meander-v2", summary: `Meander v2 started (${app.view.tasks.length} tasks)` });
 
 // ---- Governor & Host Telemetry State ----
@@ -682,6 +687,18 @@ async function memoryGuardianLoop() {
   }
 }
 
+// TommosCRM/gates open PRs missing owner's APPROVED review (every 2 minutes, non-blocking)
+let gatesBusy = false;
+async function gatesPrsLoop() {
+  if (gatesBusy) return;
+  gatesBusy = true;
+  try {
+    await app.syncGatesPrs();
+  } finally {
+    gatesBusy = false;
+  }
+}
+
 // Kick off loops cleanly
 fastLoop();
 setTimeout(governorLoop, 1500);
@@ -689,6 +706,7 @@ setTimeout(() => void memoryGuardianLoop(), 8_000);
 void oracleLoop();
 void liveLoop();
 setTimeout(() => void conflictsLoop(), 5000);
+setTimeout(() => void gatesPrsLoop(), 2500);
 
 const timers = [
   setInterval(fastLoop, 2_000),
@@ -698,6 +716,7 @@ const timers = [
   setInterval(() => void oracleLoop(), 15_000),
   setInterval(() => void liveLoop(), 15_000),
   setInterval(() => void conflictsLoop(), 60_000),
+  setInterval(() => void gatesPrsLoop(), GATES_POLL_MS),
 ];
 
 const server = Bun.serve({ hostname: "127.0.0.1", port: PORT, fetch: app.fetch, idleTimeout: 0 });

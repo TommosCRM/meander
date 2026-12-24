@@ -14,6 +14,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { planLabelsMatch, planOf, type Step, type Task, type TaskPlan, type Words } from "./plan";
+import { gatesCycleKey, isApprovedByOwner, type GatesPrRaw, type GatesPrRow } from "./gates-prs";
 
 export type PlanViolation = { task_id: string; error: string };
 
@@ -245,11 +246,33 @@ export class MeanderDB {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS gates_prs (
+        pr_number INTEGER PRIMARY KEY,
+        repo TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        head_sha TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        is_draft INTEGER NOT NULL DEFAULT 0,
+        approved_by_owner INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'open',
+        pushed_cycle_key TEXT,
+        first_seen_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_gates_prs_state ON gates_prs(state, pr_number);
     `);
-    // Additive migration for existing meander.sqlite databases created before immutable task plans.
+    // Additive migration for existing meander.sqlite databases created before immutable task plans / first_seen_at.
     const taskCols = this.db.query("PRAGMA table_info(tasks)").all() as Array<{ name: string }>;
     if (!taskCols.some((c) => c.name === "plan_json")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN plan_json TEXT;");
+    }
+    if (!taskCols.some((c) => c.name === "first_seen_at")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN first_seen_at INTEGER;");
     }
   }
 
@@ -285,14 +308,15 @@ export class MeanderDB {
         existingPlanById.set(row.id, planOf(parsed));
       }
       const upsert = this.db.query(`
-        INSERT INTO tasks (id, title, status, note, source, explain, check_text, asks_json, steps_json, prs_json, left_json, plan_json, off_screen, raw_json, ord, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tasks (id, title, status, note, source, explain, check_text, asks_json, steps_json, prs_json, left_json, plan_json, off_screen, raw_json, ord, updated_at, first_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           title = excluded.title, status = excluded.status, note = excluded.note, source = excluded.source,
           explain = excluded.explain, check_text = excluded.check_text, asks_json = excluded.asks_json,
           steps_json = excluded.steps_json, prs_json = excluded.prs_json, left_json = excluded.left_json,
           plan_json = excluded.plan_json, off_screen = excluded.off_screen, raw_json = excluded.raw_json,
-          ord = excluded.ord, updated_at = excluded.updated_at
+          ord = excluded.ord, updated_at = excluded.updated_at,
+          first_seen_at = COALESCE(tasks.first_seen_at, excluded.first_seen_at)
       `);
       let ord = 0;
       let changed = 0;
@@ -334,7 +358,7 @@ export class MeanderDB {
           t.id, t.title, t.status, t.note, t.source, t.explain, t.check,
           JSON.stringify(t.asks), JSON.stringify(t.steps), JSON.stringify(t.prs), JSON.stringify(t.left),
           effectivePlan ? JSON.stringify(effectivePlan) : null,
-          raw.offScreen ? 1 : 0, JSON.stringify(rawOut), ord++, now,
+          raw.offScreen ? 1 : 0, JSON.stringify(rawOut), ord++, now, now,
         );
         changed++;
       }
@@ -625,5 +649,91 @@ export class MeanderDB {
         error: r.error == null ? null : String(r.error),
       };
     });
+  }
+
+  getTaskFirstSeenMap(): Map<string, number> {
+    const rows = this.db.query("SELECT id, first_seen_at, updated_at FROM tasks").all() as Array<{ id: string; first_seen_at: number | null; updated_at: number }>;
+    return new Map(rows.map((r) => [r.id, r.first_seen_at ?? r.updated_at]));
+  }
+
+  // ---- TommosCRM/gates PRs waiting on owner approval ----
+  listOpenGatesPrs(): GatesPrRow[] {
+    return this.db.query("SELECT * FROM gates_prs WHERE state = 'open' ORDER BY created_at ASC, pr_number ASC").all() as GatesPrRow[];
+  }
+
+  markGatesPrPushed(prNumber: number, cycleKey: string) {
+    this.db.query("UPDATE gates_prs SET pushed_cycle_key = ? WHERE pr_number = ?").run(cycleKey, prNumber);
+  }
+
+  syncGatesPrs(params: {
+    repo: string;
+    openPrs: GatesPrRaw[];
+    approverLogins: readonly string[];
+    now: number;
+  }): { waiting: GatesPrRow[]; toPush: Array<{ row: GatesPrRow; cycleKey: string }>; enteredNumbers: number[]; resolvedNumbers: number[] } {
+    const tx = this.db.transaction(() => {
+      const existing = this.db.query("SELECT * FROM gates_prs").all() as GatesPrRow[];
+      const existingByNum = new Map(existing.map((r) => [r.pr_number, r]));
+      const seenOpenNums = new Set<number>();
+      const toPush: Array<{ row: GatesPrRow; cycleKey: string }> = [];
+      const enteredNumbers: number[] = [];
+      const resolvedNumbers: number[] = [];
+
+      const upsert = this.db.query(`
+        INSERT INTO gates_prs (
+          pr_number, repo, title, url, author, head_sha, created_at, updated_at,
+          is_draft, approved_by_owner, state, pushed_cycle_key, first_seen_at, last_seen_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pr_number) DO UPDATE SET
+          repo = excluded.repo, title = excluded.title, url = excluded.url, author = excluded.author,
+          head_sha = excluded.head_sha, created_at = excluded.created_at, updated_at = excluded.updated_at,
+          is_draft = excluded.is_draft, approved_by_owner = excluded.approved_by_owner, state = excluded.state,
+          pushed_cycle_key = excluded.pushed_cycle_key, last_seen_at = excluded.last_seen_at, resolved_at = excluded.resolved_at
+      `);
+
+      for (const pr of params.openPrs) {
+        seenOpenNums.add(pr.number);
+        const prev = existingByNum.get(pr.number);
+        const approved = isApprovedByOwner(pr, params.approverLogins);
+        const draft = Boolean(pr.isDraft);
+        const waiting = !draft && !approved;
+        const cycleKey = gatesCycleKey(pr);
+        const author = pr.author?.login?.trim() || "";
+        const headSha = (pr.headRefOid || "").trim();
+        const updatedAt = pr.updatedAt || pr.createdAt;
+
+        if (waiting) {
+          if (!prev || prev.state !== "open") enteredNumbers.push(pr.number);
+          const pushedKey = prev?.pushed_cycle_key ?? null;
+          upsert.run(
+            pr.number, params.repo, pr.title, pr.url, author, headSha, pr.createdAt, updatedAt,
+            0, 0, "open", pushedKey, prev?.first_seen_at ?? params.now, params.now, null,
+          );
+          if (pushedKey !== cycleKey) {
+            const row = this.db.query("SELECT * FROM gates_prs WHERE pr_number = ?").get(pr.number) as GatesPrRow;
+            toPush.push({ row, cycleKey });
+          }
+        } else {
+          if (prev?.state === "open") resolvedNumbers.push(pr.number);
+          upsert.run(
+            pr.number, params.repo, pr.title, pr.url, author, headSha, pr.createdAt, updatedAt,
+            draft ? 1 : 0, approved ? 1 : 0, "resolved", null, prev?.first_seen_at ?? params.now, params.now,
+            prev?.resolved_at ?? params.now,
+          );
+        }
+      }
+
+      const resolveMissing = this.db.query("UPDATE gates_prs SET state = 'resolved', pushed_cycle_key = NULL, resolved_at = ? WHERE pr_number = ?");
+      for (const prev of existing) {
+        if (prev.state === "open" && !seenOpenNums.has(prev.pr_number)) {
+          resolveMissing.run(params.now, prev.pr_number);
+          resolvedNumbers.push(prev.pr_number);
+        }
+      }
+
+      return { waiting: this.listOpenGatesPrs(), toPush, enteredNumbers, resolvedNumbers };
+    });
+
+    return tx();
   }
 }

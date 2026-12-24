@@ -9,6 +9,10 @@ self.addEventListener("push", (e) => {
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
   const url = e.notification.data?.url || "/";
+  if (/^https?:\/\//i.test(url)) {
+    e.waitUntil(self.clients.openWindow(url));
+    return;
+  }
   const question = new URLSearchParams(url.split("?")[1] ?? "").get("q");
   e.waitUntil(self.clients.matchAll({ type: "window" }).then((all) => {
     if (!all[0]) return self.clients.openWindow(url);
