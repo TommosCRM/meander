@@ -22,7 +22,7 @@ import { theConfig, theWordsDir } from "./config";
 import type { MemHog } from "./db";
 import {
   aCpuReader, aMover, decideGovernor, factsOfProcess, freeOfThePause, holdTheBox, nextTurnFree, oracleRuns, overTheLimit, pauseGroupOf, probeOracleMetrics, readHetznerMetrics,
-  reviewsByTask, sampleProcStat, scanHeavyProcessesForTask, scanTopMemoryHogs, theBox, walksWithATurn, wentBack, whomToPause, type GovernorCandidate, type PressureState, type StoppedEntry,
+  reviewsByTask, sampleProcStat, scanHeavyProcessesForTask, scanTopMemoryHogs, standRuns, theBox, walksWithATurn, wentBack, whomToPause, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
 import {
   evaluateHostAlerts, findRunawayProcesses, readOomKillCount, scanUserProcesses,
@@ -337,7 +337,10 @@ function governorLoop() {
   const box = theBox();
   const runs = oracleRuns("/proc", box);
   for (const pid of freeThem(runs, "tommos-oracle-run", (n, title) => `oracle-run (процессов: ${n}) вышел из паузы «${title}»: он отправляет работу на Oracle`)) freedRuns.add(pid);
-  const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid), "/proc", runs);
+  // The Meta stand's runner (tommos-the-stands-runner-pass / the-stands-own-runner) is never frozen; one in a pause goes out of it.
+  const stands = standRuns("/proc", box);
+  freeThem(stands, "tommos-stand-runner", (n, title) => `проход стенда (процессов: ${n}) вышел из паузы «${title}»: стенд не встаёт на паузу`);
+  const scanned = scanHeavyProcessesForTask((p) => ownerOf(p, where) ?? frozenUnder(p.pid), "/proc", new Set([...runs, ...stands]));
   const walks = walksWithATurn();
   const heavyOf = (id: string) => scanned.filter((p) => p.task === id);
   const loose = scanned.filter((p) => !p.task || !ordered.some((t) => t.id === p.task));
