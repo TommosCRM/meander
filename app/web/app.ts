@@ -4,6 +4,16 @@ import { get as getPasskeyAssertion } from "./webauthn";
 import { runShipNowPress, type ShownShipNowCard } from "./ship-now-verify";
 
 type ShipNowItem = ShownShipNowCard;
+type GatesPrItem = {
+  number: number;
+  repo: string;
+  title: string;
+  url: string;
+  author: string;
+  headSha: string;
+  createdAt: string;
+  updatedAt: string;
+};
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -85,6 +95,8 @@ type View = {
   awaited?: Record<string, string>;
   shipNow?: ShipNowItem[];
   shipNowError?: string;
+  gatesPrs?: GatesPrItem[];
+  gatesPrsError?: string;
 };
 type Tab = "queue" | "now" | "servers" | "feed";
 
@@ -96,6 +108,7 @@ let beat = 0;
 let saying = "";
 const FOLD_KEY = "meander.folds";
 const defaultFolds: Record<string, boolean> = {
+  gatesPrs: true,
   answered: true,
   ok: true,
   hold: true,
@@ -132,6 +145,13 @@ const drawnShipNowCards = new Map<string, ShipNowItem>();
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const SPIN = ["◐", "◓", "◑", "◒"];
 const STALE_MS = 60_000;
+const STALL_MS = 2 * 3600_000;
+const stallInfo = (iso: string | undefined, now: number): { ageMs: number; stalled: boolean } => {
+  const ts = iso ? Date.parse(iso) : NaN;
+  if (!Number.isFinite(ts)) return { ageMs: 0, stalled: false };
+  const ageMs = Math.max(0, now - ts);
+  return { ageMs, stalled: ageMs >= STALL_MS };
+};
 
 const fmtAge = (ms: number): string => {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -213,6 +233,16 @@ function drawHeader(v: View, now: number): string {
   if (frozenCount > 0) chips.push(`<span class="chip warn">Frozen ${frozenCount}</span>`);
   const staleFacts = (v.facts ?? []).filter((f) => f.status !== "fresh");
   if (staleFacts.length > 0) chips.push(`<span class="chip bad">Stale/unread ${staleFacts.length}</span>`);
+  const waitSources = [
+    ...(v.questions ?? []).map((q) => stallInfo(q.at, now)),
+    ...(v.gatesPrs ?? []).map((pr) => stallInfo(pr.createdAt, now)),
+    ...(v.shipNow ?? []).map((s) => stallInfo(s.at, now)),
+  ];
+  const taskAskCount = v.tasks.filter((t) => t.status !== "done" && !v.words.declined.includes(t.id) && !(v.questions ?? []).some((q) => q.task === t.id) && waitsForHim(t, [])).length;
+  const waitingTotal = waitSources.length + taskAskCount;
+  const stalledCount = waitSources.filter((w) => w.stalled).length;
+  if (waitingTotal > 0) chips.push(`<span class="chip warn">Ждёт Юрия ${waitingTotal}</span>`);
+  if (stalledCount > 0) chips.push(`<span class="chip bad">Застряло &gt;2ч: ${stalledCount}</span>`);
   if (chips.length) h += `<div class="chips">${chips.join("")}</div>`;
   h += "</div>";
 
@@ -221,6 +251,7 @@ function drawHeader(v: View, now: number): string {
   if (v.error) problems.push(v.error);
   if (l.error) problems.push(l.error);
   if (v.questionsError) problems.push(v.questionsError);
+  if (v.gatesPrsError) problems.push(v.gatesPrsError);
   if (l.at && now - Date.parse(l.at) > STALE_MS) problems.push(`Живые данные старше минуты (${fmtAge(now - Date.parse(l.at))}).`);
   for (const f of staleFacts) {
     const age = f.observed_at ? fmtAge(now - f.observed_at) : "никогда";
@@ -284,12 +315,14 @@ function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number:
   const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
 
   const asksHim = waitsForHim(t, v.questions);
-  const question = v.questions?.some((q) => q.task === t.id) ? button("Ответить на вопрос", "answer-it", t.id, "primary") : button("Задать вопрос", "ask", t.id);
+  const openQ = v.questions?.find((q) => q.task === t.id);
+  const qStall = openQ ? stallInfo(openQ.at, Date.now()) : { ageMs: 0, stalled: false };
+  const question = openQ ? button("Ответить на вопрос", "answer-it", t.id, "primary") : button("Задать вопрос", "ask", t.id);
   // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
   const waitsFor = t.status !== "done" && (held.has(t.id) || (t.status === "blocked" && !asksHim)) ? whomItWaitsFor(t) : "";
   const st = mine ? stateOf() : null;
   const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
-  let h = `<div class="row${chosen === t.id ? " open" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${asksHim ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}</button>`;
+  let h = `<div class="row${chosen === t.id ? " open" : ""}${qStall.stalled ? " stalled" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${asksHim ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}${qStall.stalled ? ` <span class="chip bad stall-badge">Застряло ${fmtAge(qStall.ageMs)}</span>` : ""}</button>`;
 
   if (waitsFor) h += `<p class="dim">${esc(waitsFor)}</p>`;
   if (held.has(t.id)) {
@@ -455,8 +488,9 @@ function takeTheView(next: View) {
 function drawQuestion() {
   const all = theCards(), card = theCard(all), q = card?.question;
   if (card?.id !== asked) { asked = card?.id ?? ""; choice = ""; ownWords = ""; }
+  const qStall = q ? stallInfo(q.at, Date.now()) : { ageMs: 0, stalled: false };
   let h = refused ? `<p class="red">${esc(refused)}</p>` : "";
-  if (card) h += `<div class="card question"><div class="card-head"><b>${esc(card.title)}</b>${all.length > 1 ? `<button class="act next" data-act="next" data-id="" aria-label="Следующий вопрос">${all.indexOf(card) + 1} из ${all.length} ›</button>` : ""}</div>`;
+  if (card) h += `<div class="card question${qStall.stalled ? " stalled" : ""}"><div class="card-head"><b>${esc(card.title)}</b>${qStall.stalled ? `<span class="chip bad stall-badge">Застряло ${fmtAge(qStall.ageMs)} (&gt;2ч)</span>` : ""}${all.length > 1 ? `<button class="act next" data-act="next" data-id="" aria-label="Следующий вопрос">${all.indexOf(card) + 1} из ${all.length} ›</button>` : ""}</div>`;
   if (card?.pressedAt) {
     const late = Date.now() - Date.parse(card.pressedAt) >= LATE_MS;
     h += `<p class="ask" role="status">${late ? "Вопрос ещё не готов: лид занят." : "Лид пишет вопрос. Он появится здесь."}</p>${late ? `<p class="dim">Ты нажал «Задать вопрос» в ${hourOf(card.pressedAt)}.</p>` : ""}</div>`;
@@ -520,8 +554,9 @@ function drawShipNow() {
   for (const item of items) {
     const busy = shipNowBusy === item.id;
     const isProof = item.kind === "key_proof";
+    const sStall = stallInfo(item.at, Date.now());
     const head = isProof ? "Проверка ключа телефона" : `Выпустить сейчас · PR #${item.pr}`;
-    h += `<div class="card ship-now"><div class="card-head"><b>${esc(head)}</b>${isProof ? "" : `<span class="dim mono">${esc(item.sha.slice(0, 9))}</span>`}</div>`;
+    h += `<div class="card ship-now${sStall.stalled ? " stalled" : ""}"><div class="card-head"><b>${esc(head)}</b>${sStall.stalled ? `<span class="chip bad stall-badge">Застряло ${fmtAge(sStall.ageMs)} (&gt;2ч)</span>` : ""}${isProof ? "" : `<span class="dim mono">${esc(item.sha.slice(0, 9))}</span>`}</div>`;
     h += `<p><b>${esc(item.title)}</b></p>`;
     if (isProof) {
       h += `<p class="whole">${esc(item.reason)}</p><p class="dim">Одноразовая проверка ключа iPhone. Действует 5 минут.</p>`;
@@ -605,6 +640,21 @@ if (shipNowEl) shipNowEl.onclick = async (e) => {
   }
 };
 
+function drawGatesPrs(prs: GatesPrItem[], now: number): string {
+  if (!prs.length) return "";
+  const open = foldsOpen.gatesPrs ?? true;
+  const rows = prs.map((pr) => {
+    const { ageMs, stalled } = stallInfo(pr.createdAt, now);
+    return `<div class="waiting-row${stalled ? " stalled" : ""}">` +
+      `<div class="waiting-head"><span class="kind-pill ${stalled ? "bad" : "warn"}">gates PR #${pr.number}</span>` +
+      `<a class="pr-link" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">${esc(pr.title)}</a></div>` +
+      `<div class="waiting-meta"><span class="dim">${esc(pr.author || "bot")} · ждёт ${fmtAge(ageMs)}</span>` +
+      `${stalled ? `<span class="chip bad stall-badge">Застряло &gt;2ч</span>` : ""}` +
+      `<a class="act link-btn" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">Открыть PR ↗</a></div></div>`;
+  }).join("");
+  return `<details class="fold"${open ? " open" : ""} data-fold="gatesPrs"><summary><h2>Gates PR · Ждёт Approve (${prs.length})</h2></summary>${rows}</details>`;
+}
+
 function draw() {
   if (!view) return;
   drawShipNow();
@@ -639,6 +689,8 @@ function draw() {
       return `<details class="fold"${open ? " open" : ""} data-fold="${key}"><summary><h2>${title} (${ids.length})</h2></summary>${body}</details>`;
     };
     const answered = v.answered ?? [];
+    const gatesPrs = v.gatesPrs ?? [];
+    if (gatesPrs.length) h += drawGatesPrs(gatesPrs, now);
     if (answered.length) h += `<details class="fold"${foldsOpen.answered ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
     h += section("ok", "Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
     if (s.hold.length) h += section("hold", "Hold", s.hold);

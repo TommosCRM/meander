@@ -28,6 +28,10 @@ import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
 import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed, theLineOf } from "../../daemon/questions.mjs";
 import { SHIP_NOW_CHANGED_MSG, SHIP_NOW_FILE, buildShipNowPayload, changeShipNow, isShipNowEntry, readShipNow, shipNowChallenge, shipNowWordsHash } from "../../daemon/ship-now.mjs";
+import {
+  GATES_REPO, buildWaitingSnapshot, fetchGatesPrsWithGh, gatesPrViewOf, parseApproverLogins,
+  type GatesPrRaw, type GatesPrView,
+} from "./gates-prs";
 
 export type ShipNowPayload = {
   v: 1;
@@ -86,6 +90,12 @@ export type Config = {
   wordsDir?: string;
   /** Optional override for tests. */
   agentToken?: string;
+  /** GitHub repo to poll for PRs missing owner approval (default `TommosCRM/gates`). */
+  gatesRepo?: string;
+  /** GitHub login(s) whose `APPROVED` review clears a `gates` PR (or `MEANDER_APPROVER_LOGIN`). */
+  gatesApproverLogin?: string;
+  /** Optional injectable PR fetcher for tests (defaults to `gh pr list`). */
+  fetchGatesPrs?: () => Promise<GatesPrRaw[]>;
 };
 
 export type ViewV2 = {
@@ -110,6 +120,9 @@ export type ViewV2 = {
   /** Open hardware-Passkey «Выпустить сейчас» / key-proof requests waiting on the phone. */
   shipNow: ShipNowView[];
   shipNowError: string;
+  /** Open non-draft PRs in `TommosCRM/gates` missing owner's `APPROVED` review. */
+  gatesPrs: GatesPrView[];
+  gatesPrsError: string;
 };
 
 const ANSWERED_MS = 24 * 3600_000;
@@ -201,6 +214,8 @@ export function theApp(cfg: Config) {
     awaited: JSON.parse(db.getMeta("awaited") ?? "{}"),
     shipNow: [],
     shipNowError: "",
+    gatesPrs: db.listOpenGatesPrs().map(gatesPrViewOf),
+    gatesPrsError: "",
   };
 
   const phones = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -212,6 +227,7 @@ export function theApp(cfg: Config) {
   let pending: ReturnType<typeof setTimeout> | null = null;
   let lastPlanViolations: PlanViolation[] = [];
   let titles = new Map<string, string>();
+  let taskCreatedAt = new Map<string, string>();
   const saidAt = new Map<string, number>();
 
   const refreshDynamicView = () => {
@@ -271,7 +287,15 @@ export function theApp(cfg: Config) {
       const ts = now();
       let rejected: PlanViolation[] = [];
       if (Array.isArray(rawTasks)) {
-        titles = new Map((rawTasks as { id?: string; title?: string }[]).map((x) => [String(x?.id), String(x?.title ?? "")]));
+        const rawList = rawTasks as Array<{ id?: string; title?: string; createdAt?: string; textAt?: string }>;
+        titles = new Map(rawList.map((x) => [String(x?.id), String(x?.title ?? "")]));
+        taskCreatedAt = new Map(
+          rawList.flatMap((x) => {
+            const id = typeof x?.id === "string" ? x.id : "";
+            const ts = typeof x?.createdAt === "string" && x.createdAt ? x.createdAt : typeof x?.textAt === "string" ? x.textAt : "";
+            return id && ts ? [[id, ts] as const] : [];
+          }),
+        );
         const res = db.replaceTasksFromJson(rawTasks, parsedTasks, ts);
         rejected = res.rejected;
       }
@@ -439,6 +463,62 @@ export function theApp(cfg: Config) {
       view.shipNowError = "Выпустить сейчас не прочитано: " + String(e).slice(0, 140);
     }
     return theView() !== was;
+  }
+
+  /** Polls open PRs in `TommosCRM/gates`, updates SQLite + view, dedupes Web Push, and records facts honestly. */
+  async function syncGatesPrs(): Promise<boolean> {
+    const gatesRepo = (cfg.gatesRepo ?? GATES_REPO).trim() || GATES_REPO;
+    const approverLogins = parseApproverLogins(cfg.gatesApproverLogin ?? process.env.MEANDER_APPROVER_LOGIN);
+    const was = JSON.stringify([view.gatesPrs, view.gatesPrsError]);
+    const t = now();
+    try {
+      const openPrs = await (cfg.fetchGatesPrs ?? (() => fetchGatesPrsWithGh(gatesRepo)))();
+      const res = db.syncGatesPrs({ repo: gatesRepo, openPrs, approverLogins, now: t });
+      view.gatesPrs = res.waiting.map(gatesPrViewOf);
+      view.gatesPrsError = "";
+      db.setFact({
+        key: "github.gates_prs",
+        value: { waiting: res.waiting.length, totalOpen: openPrs.length, repo: gatesRepo },
+        source: "gh pr list",
+        observed_at: t,
+        ttl_ms: 300_000,
+        status: "fresh",
+      });
+      for (const n of res.enteredNumbers) {
+        const pr = res.waiting.find((r) => r.pr_number === n);
+        if (pr) emitEvent({ kind: "gates_pr_waiting", actor: "gates-poller", summary: `gates PR #${n} ждёт Approve: ${pr.title}`, data: { pr: n, url: pr.url } });
+      }
+      for (const n of res.resolvedNumbers) {
+        emitEvent({ kind: "gates_pr_resolved", actor: "gates-poller", summary: `gates PR #${n} снят с ожидания (approved/merged/closed)`, data: { pr: n } });
+      }
+      for (const { row, cycleKey } of res.toPush) {
+        db.markGatesPrPushed(row.pr_number, cycleKey);
+        void cfg.send?.({
+          title: `Gates PR #${row.pr_number} ждёт Approve`,
+          body: row.title,
+          lines: [`${row.author || "bot"} · ${row.url}`],
+          url: row.url,
+          tag: `gates-pr-${row.pr_number}`,
+        }).catch((err) => console.error("[push] not sent:", String(err).slice(0, 160)));
+      }
+    } catch (e) {
+      const msg = String(e instanceof Error ? e.message : e).slice(0, 140);
+      view.gatesPrsError = "Gates PR не прочитаны: " + msg;
+      const prevFact = db.listFacts(t).find((f) => f.key === "github.gates_prs");
+      const prevObservedAt = prevFact?.observed_at ?? null;
+      db.setFact({
+        key: "github.gates_prs",
+        value: { waiting: view.gatesPrs.length, repo: gatesRepo },
+        source: "gh pr list",
+        observed_at: prevObservedAt,
+        ttl_ms: 300_000,
+        status: prevObservedAt != null ? "stale" : "unread",
+        error: msg,
+      });
+    }
+    const changed = JSON.stringify([view.gatesPrs, view.gatesPrsError]) !== was;
+    if (changed) tell();
+    return changed;
   }
 
   /** Strict phone-session check for hardware-Passkey routes: Agent Bearer token ALWAYS gets 403. */
@@ -918,6 +998,24 @@ export function theApp(cfg: Config) {
     if (/^[\w.-]+$/.test(name) && !name.startsWith(".") && existsSync(join(cfg.pages.dir, name))) return aFile(name);
 
     if (path === "/api/state") { refreshDynamicView(); return json(view); }
+    if (path === "/api/waiting" && req.method === "GET") {
+      refreshDynamicView();
+      const t = now();
+      return json(
+        buildWaitingSnapshot({
+          tasks: view.tasks,
+          words: view.words,
+          questions: view.questions,
+          gatesPrs: view.gatesPrs,
+          shipNow: view.shipNow,
+          facts: view.facts,
+          taskCreatedAt,
+          taskFirstSeenAt: db.getTaskFirstSeenMap(),
+          origin: cfg.origin,
+          now: t,
+        }),
+      );
+    }
     if (path === "/api/metrics") {
       const t = now();
       return json({ ok: true, at: t, hosts: db.listHostMetrics(), slots: db.listActiveSlots(undefined, t), facts: db.listFacts(t) });
@@ -990,5 +1088,5 @@ export function theApp(cfg: Config) {
     return json({ error: "Нет такого адреса." }, { status: 404 });
   }
 
-  return { fetch, view, store, db, readThePlan, readTheQuestions, readTheShipNow, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
+  return { fetch, view, store, db, readThePlan, readTheQuestions, readTheShipNow, syncGatesPrs, readTheCores, takeTheLive, tell, emitEvent, refreshDynamicView, aLook, setConflicts: (ids: string[]) => { view.conflicts = ids; } };
 }
