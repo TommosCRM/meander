@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// The three places of work (daemon/places.mjs holds the rule).
+//   meander-place                                       who holds a place, and who waits
+//   meander-place --take <task> --who <owner> [--critical <what is broken on production>]
+//   meander-place --free <task> --by <who looked> --where <place> --saw <what> --shown <file or link>
+//   meander-place --stopped <task> --words <the id of Yura's words>
+//   meander-place --waits <task> --question <q-id>  |  --person <name> --until <day>
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { londonHour } from '../daemon/questions.mjs'
+import { changePlaces, free, holds, orderOf, PLACES, questionsOf, readPlaces, stopped, take, waits } from '../daemon/places.mjs'
+
+const stop = why => { console.error('meander-place: ' + why); process.exit(1) }
+try {
+  const names = ['take', 'free', 'stopped', 'waits', 'who', 'critical', 'by', 'where', 'saw', 'shown', 'words', 'question', 'person', 'until']
+  const { values: v } = parseArgs({ options: Object.fromEntries(names.map(n => [n, { type: 'string' }])) })
+  const dir = process.env.MEANDER_PLAN ?? JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? join(homedir(), '.config/meander/config.json'), 'utf8')).planDir
+  const questions = questionsOf(dir), now = Date.now()
+  const acts = {
+    take: all => take(all, { task: v.take, who: v.who, critical: v.critical, order: orderOf(dir), questions, now }),
+    free: all => free(all, { ...v, task: v.free, now }),
+    stopped: all => {
+      const day = /^(\d{4}-\d{2}-\d{2})#\d{4}$/.exec(v.words ?? '')?.[1]
+      if (!day) return { ok: false, why: '--words is an id such as 2026-12-24#1791' }
+      const lines = readFileSync(join(process.env.YURIS_WORDS ?? '/srv/yuris-words', day + '.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+      return stopped(all, { task: v.stopped, words: v.words, lines, now })
+    },
+    waits: all => waits(all, { ...v, task: v.waits, questions, now }),
+  }
+  const act = Object.keys(acts).filter(k => v[k] !== undefined)
+  if (act.length > 1) stop('one act at a time')
+  if (act.length) { const r = changePlaces(dir, acts[act[0]]); if (!r.ok) stop(r.why) }
+  const all = readPlaces(dir), held = all.filter(p => holds(p, all, questions, now))
+  console.log(held.length + ' of ' + PLACES + ' places are held')
+  for (const p of all.filter(p => !p.freed)) console.log((held.includes(p) ? 'in work  ' : 'waits    ') + p.task + '  ' + p.who + '  since ' + londonHour(p.at) + (held.includes(p) ? '' : '  ' + JSON.stringify(p.waits ?? { pushedBy: p.pushedBy })))
+} catch (e) { stop(e.message) }

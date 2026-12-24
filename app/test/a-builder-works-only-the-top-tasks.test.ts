@@ -20,7 +20,7 @@ const IN_CHECK = [{ kind: "gates", pr: 3600, text: "PR #3600 in check (check in_
 const hook = (input: Record<string, unknown>, env: Record<string, string> = {}, plan = FIXTURE) => {
   const done = spawnSync("python3", [SCRIPT], {
     input: JSON.stringify({ tool_name: "Agent", tool_input: input }), encoding: "utf8",
-    env: { ...process.env, MEANDER_PLAN: plan, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", ...env },
+    env: { ...process.env, MEANDER_PLAN: plan, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", MEANDER_PLACES: join(root, "places-" + Math.random().toString(36).slice(2) + ".json"), ...env },
   });
   expect(done.status).toBe(0);
   return done.stdout.trim() ? (JSON.parse(done.stdout).hookSpecificOutput.permissionDecisionReason as string) : "";
@@ -66,7 +66,7 @@ describe("a message that wakes a builder goes by the same rule (24 Dec 06:16: a 
   const say = (to: string, message: unknown, env: Record<string, string> = {}) => {
     const done = spawnSync("python3", [SCRIPT], {
       input: JSON.stringify({ tool_name: "SendMessage", tool_input: { to, summary: "s", message } }), encoding: "utf8",
-      env: { ...process.env, MEANDER_PLAN: FIXTURE, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", ...env },
+      env: { ...process.env, MEANDER_PLAN: FIXTURE, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", MEANDER_PLACES: join(root, "places-" + Math.random().toString(36).slice(2) + ".json"), ...env },
     });
     expect(done.status).toBe(0);
     return done.stdout.trim() ? (JSON.parse(done.stdout).hookSpecificOutput.permissionDecisionReason as string) : "";
