@@ -17,11 +17,12 @@ the load and asks it:
     reads no pressure (busy3 under 80%, PSI, the RAM floor); the 1-minute load, under 70% of the cores, is read only when the
     governor does not answer; a task below it gets none. No fixed limit of two.
 A message (SendMessage) to a builder wakes it, so it goes by the same rule and names its task the same way (24 Dec 2026, 06:16:
-eight builders of lower tasks were woken past the hook); one that begins «stop: <id>» passes, and so does one to another session.
+eight builders of lower tasks were woken past the hook); one that begins «stop: <id>» passes, and so does one to a builder that the record of busy holds at work on that task, or to another session.
 A brief with no «task:» line is refused. Read-only agents (Explore, Plan, claude-code-guide, reviewer, statusline-setup) pass.
 On its own error the hook refuses and says why (fail-closed): a builder that skips the order is what Yura forbade.
 """
 import json, os, re, shutil, subprocess, sys, urllib.request
+from datetime import datetime, timezone
 
 PLAN = os.environ.get("MEANDER_PLAN", "/home/claude/projects/the-crm/inbox/plan")
 BUILDER = re.compile(r"^a[0-9a-f]{16}$")  # the id of a builder that this session started
@@ -74,6 +75,19 @@ def deny(why):
     sys.exit(0)
 
 
+def works_already(builder, task):
+    """The record of busy (daemon/busy.mjs), not older than two minutes, holds this builder at work on this task."""
+    path = os.environ.get("MEANDER_BUSY") or os.path.expanduser("~/.local/state/meander/busy.json")
+    try:
+        r = json.load(open(path, encoding="utf-8"))
+        at = datetime.fromisoformat(r["at"].replace("Z", "+00:00"))
+        if abs((datetime.now(timezone.utc) - at).total_seconds()) > 120:
+            return False
+        return any(x.get("kind") == "builder" and builder[:8] in x.get("text", "") for x in r["tasks"].get(task) or [])
+    except Exception:  # an unread record proves nothing: the rule decides
+        return False
+
+
 def main():
     try:
         e = json.load(sys.stdin)
@@ -96,6 +110,8 @@ def main():
             deny("A builder's brief names its task in a line «task: <id>» (the id in inbox/plan/tasks.json). "
                  "Yura's rule: the top task of his order gets the builders; a lower one only when every task above it "
                  "waits for him or is full.")
+        if tool == "SendMessage" and works_already(ti["to"], m.group(1)):
+            sys.exit(0)
         y = json.load(open(os.path.join(PLAN, "yuri.json")))
         tj = json.load(open(os.path.join(PLAN, "tasks.json")))
         plan = {
