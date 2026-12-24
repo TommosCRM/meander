@@ -84,7 +84,7 @@ describe("a message that wakes a builder goes by the same rule (24 Dec 06:16: a 
   });
 
   it("lets a message through to a builder that already works on the task it names, whatever the load: it wakes nobody", () => {
-    const works = busyFile({ top: [{ kind: "builder", n: 1, text: "builder a0123456… since 22:19" }] });
+    const works = busyFile({ top: [{ kind: "builder", n: 1, text: "builder a0123456… since 22:19" }, ...IN_CHECK] });
     expect(say(BUILDER, "task: top\ngo on", { MEANDER_LOAD: "8", MEANDER_BUSY: works })).toBe("");
     expect(say("afedcba9876543210", "task: top\ngo on", { MEANDER_LOAD: "8", MEANDER_BUSY: works })).not.toBe("");
     const old = busyFile({ lower: [{ kind: "builder", n: 1, text: "builder a0123456… since 22:19" }] }, "2026-12-24T00:00:00Z");
