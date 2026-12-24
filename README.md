@@ -258,9 +258,9 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 
 ## The order hook
 
-`check/a-builder-works-only-the-top-tasks.py` is a PreToolUse hook of `Agent|Task`. A builder's brief names its task in a line
+`check/a-builder-works-only-the-top-tasks.py` is a PreToolUse hook of `Agent|Task|SendMessage`. A message to a builder wakes it, so it goes by the same rule («stop: <id>» passes). A builder's brief names its task in a line
 `task: <id>`; a brief with none is refused. Read-only agent types pass. On its own error it refuses (fail-closed). It needs
-`node` for the rule. Register it as the plan hook above, with `"matcher": "Agent|Task"` and the command
+`node` for the rule. Register it as the plan hook above, with `"matcher": "Agent|Task|SendMessage"` and the command
 `python3 /home/claude/projects/meander/check/a-builder-works-only-the-top-tasks.py`. `MEANDER_PLAN`, `MEANDER_LOAD` and
 `MEANDER_CORES` override the plan's folder, the load and the cores for one run; `app/test/fixtures/the-turn` is a plan where
 the top task works and the lower one is refused.

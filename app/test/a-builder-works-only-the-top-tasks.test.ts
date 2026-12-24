@@ -61,3 +61,31 @@ describe("the hook of Agent reads the one rule of the turn", () => {
     expect(hook(brief("top"), {}, join(root, "nowhere"))).toContain("could not read the plan");
   });
 });
+
+describe("a message that wakes a builder goes by the same rule (24 Dec 06:16: a stopped builder of a lower task was woken past it)", () => {
+  const say = (to: string, message: unknown, env: Record<string, string> = {}) => {
+    const done = spawnSync("python3", [SCRIPT], {
+      input: JSON.stringify({ tool_name: "SendMessage", tool_input: { to, summary: "s", message } }), encoding: "utf8",
+      env: { ...process.env, MEANDER_PLAN: FIXTURE, MEANDER_LOAD: "0", MEANDER_CORES: "8", MEANDER_BUSY: NOBODY, MEANDER_REFRESH: "false", ...env },
+    });
+    expect(done.status).toBe(0);
+    return done.stdout.trim() ? (JSON.parse(done.stdout).hookSpecificOutput.permissionDecisionReason as string) : "";
+  };
+  const BUILDER = "a0123456789abcdef";
+
+  it("refuses the builder of a lower task while the top one can take the cores, and lets the top one through", () => {
+    expect(say(BUILDER, "task: lower\ngo on")).toContain("«top» (1): not busy: nobody works");
+    expect(say(BUILDER, "task: top\ngo on")).toBe("");
+    expect(say(BUILDER, "task: lower\ngo on", { MEANDER_BUSY: busyFile({ top: IN_CHECK }) })).toBe("");
+  });
+
+  it("refuses a message to a builder that names no task", () => {
+    expect(say(BUILDER, "go on")).toContain("task: <id>");
+  });
+
+  it("lets a stop through at any time, and a message to another session", () => {
+    expect(say(BUILDER, "stop: lower\nCommit and stop.")).toBe("");
+    expect(say("uds:/run/user/1000/cc-socks/1.sock", "hello")).toBe("");
+    expect(say("main", "done")).toBe("");
+  });
+});
