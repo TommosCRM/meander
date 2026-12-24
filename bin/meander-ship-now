@@ -73,7 +73,7 @@ try {
     const e = readShipNow(FILE).find(x => x?.id === id)
     if (!e || !isShipNowEntry(e)) stop('нет такого запроса: ' + id)
     if (e.state !== 'signed' || !e.proof) stop('ещё не подписано: ' + id + ' (' + e.state + ')')
-    console.log(formatShipNowComment(e.proof))
+    console.log(formatShipNowComment(e))
   } else if (cmd === 'list') {
     const all = readShipNow(FILE).filter(isShipNowEntry)
     if (!all.length) {

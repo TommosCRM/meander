@@ -1,17 +1,9 @@
 // Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
 import { LATE_MS, barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
 import { get as getPasskeyAssertion } from "./webauthn";
+import { runShipNowPress, type ShownShipNowCard } from "./ship-now-verify";
 
-type ShipNowItem = {
-  id: string;
-  at: string;
-  repo: string;
-  pr: number;
-  sha: string;
-  title: string;
-  reason: string;
-  kind: "ship_now" | "key_proof";
-};
+type ShipNowItem = ShownShipNowCard;
 
 type MemHog = { pid: number; comm: string; rss_mb: number; swap_mb: number; cmd: string };
 type HostMetric = {
@@ -136,6 +128,7 @@ const shipNowEl = rawShipNowEl && rawShipNowEl !== root ? rawShipNowEl : null;
 let drawnShipNow = "";
 let shipNowBusy = "";
 let shipNowMsg = "";
+const drawnShipNowCards = new Map<string, ShipNowItem>();
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 const SPIN = ["◐", "◓", "◑", "◒"];
 const STALE_MS = 60_000;
@@ -540,8 +533,20 @@ function drawShipNow() {
   }
   if (h !== drawnShipNow) {
     drawnShipNow = h;
+    drawnShipNowCards.clear();
+    for (const item of items) drawnShipNowCards.set(item.id, { ...item });
     shipNowEl.innerHTML = h;
   }
+}
+
+async function refreshStateAfterShipNowChange() {
+  try {
+    const r = await fetch("/api/state");
+    if (r.status === 401) { location.replace("/signin"); return; }
+    if (r.ok) takeTheView(await r.json());
+  } catch {}
+  drawnShipNow = "";
+  drawShipNow();
 }
 
 if (shipNowEl) shipNowEl.onclick = async (e) => {
@@ -550,6 +555,8 @@ if (shipNowEl) shipNowEl.onclick = async (e) => {
   const act = b.dataset.shipAct;
   const id = b.dataset.id;
   if (!id) return;
+  // Capture the EXACT card drawn on screen at the moment of the tap BEFORE any redraw!
+  const shownCard = drawnShipNowCards.get(id);
   shipNowMsg = "";
   shipNowBusy = id;
   drawShipNow();
@@ -560,18 +567,34 @@ if (shipNowEl) shipNowEl.onclick = async (e) => {
       const j = await r.json().catch(() => ({}));
       if (!r.ok) shipNowMsg = "Не отменено: " + (j.error ?? r.status);
     } else if (act === "sign") {
-      const r1 = await fetch("/api/ship-now/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) });
-      if (r1.status === 401) { location.replace("/signin"); return; }
-      const d1 = await r1.json().catch(() => ({}));
-      if (!r1.ok || !d1.options) {
-        shipNowMsg = "Не начато: " + (d1.error ?? r1.status);
+      if (!shownCard) {
+        shipNowMsg = "Запрос изменился. Прочитайте его ещё раз.";
+        await refreshStateAfterShipNowChange();
         return;
       }
-      const assertion = await getPasskeyAssertion(d1.options);
-      const r2 = await fetch("/api/ship-now/verify", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, response: assertion }) });
-      if (r2.status === 401) { location.replace("/signin"); return; }
-      const d2 = await r2.json().catch(() => ({}));
-      if (!r2.ok) shipNowMsg = "Не подписано: " + (d2.error ?? r2.status);
+      await runShipNowPress({
+        card: shownCard,
+        requestOptions: async (reqId) => {
+          const r1 = await fetch("/api/ship-now/options", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: reqId }) });
+          if (r1.status === 401) { location.replace("/signin"); return { ok: false, status: 401, error: "Нужен вход." }; }
+          const d1 = await r1.json().catch(() => ({}));
+          return { ok: r1.ok, status: r1.status, payload: d1.payload, options: d1.options, error: d1.error };
+        },
+        runWebAuthn: (options) => getPasskeyAssertion(options as never),
+        submitVerify: async (reqId, assertion) => {
+          const r2 = await fetch("/api/ship-now/verify", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: reqId, response: assertion }) });
+          if (r2.status === 401) { location.replace("/signin"); return { ok: false, status: 401, error: "Нужен вход." }; }
+          const d2 = await r2.json().catch(() => ({}));
+          return { ok: r2.ok, status: r2.status, error: d2.error };
+        },
+        onChanged: async (message) => {
+          shipNowMsg = message;
+          await refreshStateAfterShipNowChange();
+        },
+        onError: (message) => {
+          shipNowMsg = message;
+        },
+      });
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -27,7 +27,7 @@ import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
 import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed, theLineOf } from "../../daemon/questions.mjs";
-import { SHIP_NOW_FILE, buildShipNowPayload, changeShipNow, isShipNowEntry, readShipNow, shipNowChallenge } from "../../daemon/ship-now.mjs";
+import { SHIP_NOW_CHANGED_MSG, SHIP_NOW_FILE, buildShipNowPayload, changeShipNow, isShipNowEntry, readShipNow, shipNowChallenge, shipNowWordsHash } from "../../daemon/ship-now.mjs";
 
 export type ShipNowPayload = {
   v: 1;
@@ -35,6 +35,7 @@ export type ShipNowPayload = {
   repo: string;
   pr: number;
   sha: string;
+  words: string;
   issued_at: number;
   expires_at: number;
 };
@@ -552,8 +553,13 @@ export function theApp(cfg: Config) {
           const entry = all.find((x) => x?.id === c.id);
           if (!entry || !isShipNowEntry(entry)) return { error: "Запрос не найден.", status: 404 };
           if (entry.state !== "open") return { error: `Запрос уже закрыт (${entry.state}).`, status: 409 };
-          if (entry.repo !== c.payload.repo || entry.pr !== c.payload.pr || entry.sha !== c.payload.sha) {
-            return { error: "Запрос изменился во время подписи.", status: 409 };
+          if (
+            entry.repo !== c.payload.repo ||
+            entry.pr !== c.payload.pr ||
+            entry.sha !== c.payload.sha ||
+            shipNowWordsHash(entry.title, entry.reason) !== c.payload.words
+          ) {
+            return { error: SHIP_NOW_CHANGED_MSG, status: 409 };
           }
           entry.state = "signed";
           entry.signedAt = new Date(t).toISOString();

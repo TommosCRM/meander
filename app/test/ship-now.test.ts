@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { theApp } from "../src/server";
 import type { APush } from "../src/push-rule";
-import { canonicalShipNowPayload, shipNowChallenge } from "../../daemon/ship-now.mjs";
+import { canonicalShipNowPayload, shipNowChallenge, shipNowWordsHash } from "../../daemon/ship-now.mjs";
+import { SHIP_NOW_CHANGED_MSG, runShipNowPress, verifyServerChallengeMatchesCard } from "../web/ship-now-verify";
 
 const ORIGIN = "https://meander.tommos.ai";
 const RP_ID = "meander.tommos.ai";
@@ -157,12 +158,14 @@ describe("ship-now hardware Passkey gate", () => {
     const r1 = await post("/api/ship-now/options", { id }, phone);
     expect(r1.status).toBe(200);
     const d1 = await r1.json();
+    const expectedWords = shipNowWordsHash("Chat fix", "Model false positive on copy");
     expect(d1.payload).toEqual({
       v: 1,
       action: "ship_now",
       repo: "TommosCRM/tommos",
       pr: 4230,
       sha: SHA,
+      words: expectedWords,
       issued_at: Math.floor(clock / 1000),
       expires_at: Math.floor(clock / 1000) + 7200,
     });
@@ -170,7 +173,7 @@ describe("ship-now hardware Passkey gate", () => {
     expect(d1.options.userVerification).toBe("required");
     expect(d1.options.challenge).toBe(shipNowChallenge(d1.payload));
     expect(canonicalShipNowPayload(d1.payload)).toBe(
-      `{"v":1,"action":"ship_now","repo":"TommosCRM/tommos","pr":4230,"sha":"${SHA}","issued_at":${Math.floor(clock / 1000)},"expires_at":${Math.floor(clock / 1000) + 7200}}`,
+      `{"v":1,"action":"ship_now","repo":"TommosCRM/tommos","pr":4230,"sha":"${SHA}","words":"${expectedWords}","issued_at":${Math.floor(clock / 1000)},"expires_at":${Math.floor(clock / 1000) + 7200}}`,
     );
 
     const chalCookie = cookieFromSetCookie(r1, "plan_ship_now_challenge");
@@ -195,10 +198,11 @@ describe("ship-now hardware Passkey gate", () => {
     const shown = cli("show", id);
     expect(shown.exitCode).toBe(0);
     const comment = shown.stdout.toString().trim();
-    expect(comment.startsWith("<!-- tommos-ship-now:v1\n")).toBe(true);
-    expect(comment.endsWith("\n-->")).toBe(true);
-    const parsed = JSON.parse(comment.split("\n")[1]!);
-    expect(parsed).toEqual(d2.proof);
+    expect(comment).toContain("<!-- tommos-ship-now-title:start -->\nChat fix\n<!-- tommos-ship-now-title:end -->");
+    expect(comment).toContain("<!-- tommos-ship-now-reason:start -->\nModel false positive on copy\n<!-- tommos-ship-now-reason:end -->");
+    const proofMatch = /<!-- tommos-ship-now:v1\n([\s\S]*?)\n-->/.exec(comment);
+    expect(proofMatch).not.toBeNull();
+    expect(JSON.parse(proofMatch![1]!)).toEqual(d2.proof);
 
     // Cannot withdraw or re-sign an already signed request.
     expect(cli("withdraw", id).exitCode).toBe(1);
@@ -239,6 +243,105 @@ describe("ship-now hardware Passkey gate", () => {
     writeFileSync(join(plan, "ship-now.json"), JSON.stringify(raw));
     const okAssert = makeWebAuthnAssertion({ credentialId: CRED_ID, privateKey: keyPair.privateKey, challenge: d4.options.challenge });
     expect((await post("/api/ship-now/verify", { id, response: okAssert }, { cookie: `${phone.cookie}; ${c4}` })).status).toBe(409);
+
+    // 5. Title or reason tampered in ship-now.json between options and verify -> 409 (WYSIWYS lock check)
+    raw[0].sha = SHA;
+    writeFileSync(join(plan, "ship-now.json"), JSON.stringify(raw));
+    for (const field of ["title", "reason"] as const) {
+      const o = await post("/api/ship-now/options", { id }, phone);
+      const d = await o.json();
+      const c = cookieFromSetCookie(o, "plan_ship_now_challenge");
+      const tampered = JSON.parse(readFileSync(join(plan, "ship-now.json"), "utf8"));
+      tampered[0][field] = "Подменённый текст после показа";
+      writeFileSync(join(plan, "ship-now.json"), JSON.stringify(tampered));
+      const a = makeWebAuthnAssertion({ credentialId: CRED_ID, privateKey: keyPair.privateKey, challenge: d.options.challenge });
+      const res = await post("/api/ship-now/verify", { id, response: a }, { cookie: `${phone.cookie}; ${c}` });
+      expect(res.status).toBe(409);
+      expect((await res.json()).error).toBe(SHIP_NOW_CHANGED_MSG);
+      // Restore original text for next iteration
+      writeFileSync(join(plan, "ship-now.json"), JSON.stringify(raw));
+    }
+  });
+
+  it("WYSIWYS client gate: refuses before Face ID (0 WebAuthn calls) when sha, pr, title, reason, or challenge changed before /options", async () => {
+    const id = cli("ask", "--pr", "4240", "--sha", SHA, "--title", "Visible title", "--reason", "Visible reason").stdout.toString().trim();
+    app.readTheShipNow();
+    const shownCard = { ...app.view.shipNow[0]! };
+    const phone = phoneHeaders();
+
+    // Helper invoking the page's own runShipNowPress against the live server /api/ship-now/options.
+    const tryPress = async (mutateResponse?: (d: { payload: Record<string, unknown>; options: Record<string, unknown> }) => void) => {
+      let webauthnCalls = 0;
+      let changedMsg = "";
+      let errorMsg = "";
+      let chalCookie = "";
+      const ok = await runShipNowPress({
+        card: shownCard,
+        requestOptions: async (reqId) => {
+          const r1 = await post("/api/ship-now/options", { id: reqId }, phone);
+          chalCookie = cookieFromSetCookie(r1, "plan_ship_now_challenge");
+          const d1 = await r1.json();
+          if (mutateResponse && r1.ok) mutateResponse(d1);
+          return { ok: r1.ok, status: r1.status, payload: d1.payload, options: d1.options, error: d1.error };
+        },
+        runWebAuthn: async (options) => {
+          webauthnCalls++;
+          return makeWebAuthnAssertion({
+            credentialId: CRED_ID,
+            privateKey: keyPair.privateKey,
+            challenge: String(options.challenge),
+            counter: 5,
+          });
+        },
+        submitVerify: async (reqId, assertion) => {
+          const r2 = await post("/api/ship-now/verify", { id: reqId, response: assertion }, { cookie: `${phone.cookie}; ${chalCookie}` });
+          const d2 = await r2.json();
+          return { ok: r2.ok, status: r2.status, error: d2.error };
+        },
+        onChanged: (msg) => { changedMsg = msg; },
+        onError: (msg) => { errorMsg = msg; },
+      });
+      return { ok, webauthnCalls, changedMsg, errorMsg };
+    };
+
+    // (a) Another session rewrites sha in ship-now.json BEFORE /options -> page NEVER calls Face ID!
+    const orig = JSON.parse(readFileSync(join(plan, "ship-now.json"), "utf8"));
+    for (const [label, patch] of [
+      ["sha", { sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }],
+      ["pr", { pr: 9999 }],
+      ["title", { title: "Evil replaced title" }],
+      ["reason", { reason: "Evil replaced reason" }],
+    ] as const) {
+      const mutated = [{ ...orig[0], ...patch }];
+      writeFileSync(join(plan, "ship-now.json"), JSON.stringify(mutated));
+      const r = await tryPress();
+      expect(r.ok, label).toBe(false);
+      expect(r.webauthnCalls, label).toBe(0);
+      expect(r.changedMsg, label).toBe(SHIP_NOW_CHANGED_MSG);
+      expect(r.errorMsg, label).toBe("");
+    }
+
+    // (b) Restore original file, but server returns mismatched challenge -> 0 Face ID calls!
+    writeFileSync(join(plan, "ship-now.json"), JSON.stringify(orig));
+    const rBadChal = await tryPress((d) => { d.options.challenge = "tampered-challenge-aaaaaaaaaaaaaaaaaaaaaaaa"; });
+    expect(rBadChal.ok).toBe(false);
+    expect(rBadChal.webauthnCalls).toBe(0);
+    expect(rBadChal.changedMsg).toBe(SHIP_NOW_CHANGED_MSG);
+
+    // (c) Direct check on verifyServerChallengeMatchesCard: refuses mismatched words/challenge, accepts exact match.
+    const oClean = await post("/api/ship-now/options", { id }, phone);
+    const dClean = await oClean.json();
+    expect(await verifyServerChallengeMatchesCard(shownCard, dClean.payload, dClean.options.challenge)).toEqual({ ok: true });
+    expect(await verifyServerChallengeMatchesCard({ ...shownCard, reason: "Other words" }, dClean.payload, dClean.options.challenge)).toEqual({
+      ok: false,
+      message: SHIP_NOW_CHANGED_MSG,
+    });
+
+    // (d) Unmodified file: runShipNowPress passes WYSIWYS, calls Face ID once, and signs cleanly!
+    const rGood = await tryPress();
+    expect(rGood.ok).toBe(true);
+    expect(rGood.webauthnCalls).toBe(1);
+    expect(rGood.changedMsg).toBe("");
   });
 
   it("supports one-time key-proof (300s TTL) and phone cancellation", async () => {
