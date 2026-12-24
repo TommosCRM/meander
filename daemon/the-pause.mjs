@@ -52,8 +52,9 @@ export const movesOf = ({ stopped, members, order }) => stopped.flatMap(s => (me
 
 /** Every folder a path lies in or is. */
 const under = (cwd, d) => !!d && (cwd === d || cwd.startsWith(d.replace(/\/$/, '') + '/'))
-// A script of the lead that names a PR: «merge-with-the-lock.sh 3750», «scripts/merge 3750», «arm-3701.sh», «gh pr merge 3750».
-const PR_IN = /(?:merge[\w.-]*|arm[\w.-]*|review[\w.-]*|deploy[\w.-]*|gate[\w.-]*|\bpr\s+\w+)\s+#?([1-9][0-9]{1,5})\b|\barm-([1-9][0-9]{1,5})\b/gi
+// A script that is run for a PR: «bash merge-with-the-lock.sh 3750», «scripts/merge 3750», «arm-3701.sh», «gh pr merge 3750». The command
+// must BE that script: a program whose text only names a PR (a peer-ask, a prompt) is not it.
+const PR_IN = /^(?:(?:\S*\/)?(?:sh|bash|dash|zsh|node|bun|python[\d.]*|env|nice|timeout\s+\S+)\s+(?:--import\s+\S+\s+|-(?!\w*c\s)[\w-]+\s+)*)*(?:(?:\S*\/)?(?:[\w.-]*(?:merge|arm|review|deploy|gate)[\w.-]*|gh\s+pr\s+\w+)\s+#?([1-9][0-9]{1,5})\b|(?:\S*\/)?arm-([1-9][0-9]{1,5})\b)/i
 
 /**
  * The task a heavy process works for, or null (no task). p: {cwd, chain: the command lines of it and its parents}.
@@ -61,8 +62,8 @@ const PR_IN = /(?:merge[\w.-]*|arm[\w.-]*|review[\w.-]*|deploy[\w.-]*|gate[\w.-]
  *         prs: {n: id} (every PR the record joined to a task), branches: {branch: id} (the open PRs' heads), worktrees: Map branch to path,
  *         heads: Map commit to path} (whereOf makes it).
  * p.cwds: the folders of its parents. In order, for its folder and then its parents': a folder of the task; a worktree a builder's
- * brief names; the worktree of an open PR's branch; a worktree «wt-<id>». Then the worktree that stands on a commit its folders or its
- * commands name; then a worktree or a PR a command of its chain names.
+ * brief names; the worktree of an open PR's branch; a worktree «wt-<id>». Then the worktree that stands on a commit its folders
+ * name; then the PR a script of its chain is run for.
  */
 export function ownerOf(p, where) {
   // Its own folder first, then its parents' (a review's sandbox runs under the worktree's review-before-push).
@@ -76,14 +77,12 @@ export function ownerOf(p, where) {
   const own = byFolders([p.cwd ?? '', ...(p.cwds ?? [])])
   if (own) return own
   // A review's reader runs in «…/sandbox/review-<commit>/review». Its parents name the worktree; when they are gone, the commit still does.
-  for (const s of [p.cwd ?? '', ...(p.cwds ?? []), ...(p.chain ?? [])]) for (const [sha] of String(s).matchAll(/\b[0-9a-f]{40}\b/g)) {
+  for (const s of [p.cwd ?? '', ...(p.cwds ?? [])]) for (const [sha] of String(s).matchAll(/\b[0-9a-f]{40}\b/g)) {
     const d = where.heads?.get?.(sha), id = d ? byFolders([d]) : null
     if (id) return id
   }
-  for (const c of p.chain ?? []) {
-    for (const d of Object.keys(where.dirs ?? {})) if (c.includes(d + '/') || c.endsWith(d) || c.includes(d + ' ')) return where.dirs[d]
-    for (const m of String(c).matchAll(PR_IN)) { const n = m[1] ?? m[2]; if (where.prs?.[n]) return where.prs[n] }
-  }
+  // The text of a command names no owner: on 23 Dec 2026 the reviewer's peer-ask that named a builder's worktree stood frozen for two hours.
+  for (const c of p.chain ?? []) { const m = PR_IN.exec(String(c)), n = m?.[1] ?? m?.[2]; if (n && where.prs?.[n]) return where.prs[n] }
   return null
 }
 
