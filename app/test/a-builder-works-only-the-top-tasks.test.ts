@@ -83,6 +83,14 @@ describe("a message that wakes a builder goes by the same rule (24 Dec 06:16: a 
     expect(say(BUILDER, "go on")).toContain("task: <id>");
   });
 
+  it("lets a message through to a builder that already works on the task it names, whatever the load: it wakes nobody", () => {
+    const works = busyFile({ top: [{ kind: "builder", n: 1, text: "builder a0123456… since 22:19" }] });
+    expect(say(BUILDER, "task: top\ngo on", { MEANDER_LOAD: "8", MEANDER_BUSY: works })).toBe("");
+    expect(say("afedcba9876543210", "task: top\ngo on", { MEANDER_LOAD: "8", MEANDER_BUSY: works })).not.toBe("");
+    const old = busyFile({ lower: [{ kind: "builder", n: 1, text: "builder a0123456… since 22:19" }] }, "2026-12-24T00:00:00Z");
+    expect(say(BUILDER, "task: lower\ngo on", { MEANDER_BUSY: old })).not.toBe("");
+  });
+
   it("lets a stop through at any time, and a message to another session", () => {
     expect(say(BUILDER, "stop: lower\nCommit and stop.")).toBe("");
     expect(say("uds:/run/user/1000/cc-socks/1.sock", "hello")).toBe("");
