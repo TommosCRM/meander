@@ -20,7 +20,7 @@ import { theApp } from "./server";
 import { theConfig, theWordsDir } from "./config";
 import type { MemHog } from "./db";
 import {
-  aMover, decideGovernor, factsOfProcess, freeOfThePause, holdTheBox, nextTurnFree, oracleRuns, overTheLimit, pauseGroupOf, probeOracleMetrics, readHetznerMetrics,
+  aCpuReader, aMover, decideGovernor, factsOfProcess, freeOfThePause, holdTheBox, nextTurnFree, oracleRuns, overTheLimit, pauseGroupOf, probeOracleMetrics, readHetznerMetrics,
   reviewsByTask, sampleProcStat, scanHeavyProcessesForTask, scanTopMemoryHogs, theBox, walksWithATurn, wentBack, whomToPause, type GovernorCandidate, type PressureState, type StoppedEntry,
 } from "./governor";
 import {
@@ -157,14 +157,8 @@ const readWhere = (): Record<string, unknown> => {
   try { return JSON.parse(readFileSync(join(DATA_DIR, "where.json"), "utf8")); } catch { return {}; }
 };
 
-const cpuPctOfPids = (pids: number[]): number => {
-  if (!pids.length) return 0;
-  try {
-    const p = Bun.spawnSync(["ps", "-o", "pcpu=", "-p", pids.join(",")], { stdout: "pipe", stderr: "ignore" });
-    if (p.exitCode !== 0) return 0;
-    return new TextDecoder().decode(p.stdout).split("\n").reduce((acc, line) => acc + (Number(line.trim()) || 0), 0);
-  } catch { return 0; }
-};
+const readTheCpu = aCpuReader();
+const startedAt = Date.now();
 
 const hm = () => new Date().toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
 const cgOf = (task: string) => `${CGROUP_BASE}/${pauseGroupOf(task)}`;
@@ -350,6 +344,7 @@ function governorLoop() {
   const busy3 = cpuAvg(90);
   const ramAvailMb = h?.ram_avail_mb ?? 32_768;
   const psiMemSome = h?.psi_mem_some ?? null;
+  const psiCpuSome = h?.psi_cpu_some ?? null;
 
   // Hysteresis for turn width (eliminates 23:00-23:02 flip-flop!)
   prevFreeTurn = nextTurnFree(busy3, prevFreeTurn);
@@ -415,18 +410,24 @@ function governorLoop() {
     { t: { id: "no-task", title: "Процессы без задачи" }, i: 999, ps: loose },
   ].filter((x) => x.ps.length > 0);
 
-  const candidates: GovernorCandidate[] = runningRows.map((x) => {
-    const pids = mayStand(x.ps).map((p) => p.pid);
+  const rows = runningRows.map((x) => ({ ...x, pids: mayStand(x.ps).map((p) => p.pid) }));
+  const review = (id: string) => `the review of ${id}`;
+  // At every look, so that the next one has a look to compare with.
+  const cpuOf = readTheCpu(rows.flatMap((x) => x.ps.map((p) => ({ pid: p.pid, of: x.pids.includes(p.pid) ? x.t.id : review(x.t.id) }))));
+  // A task between two of its commands has no process at this look; its minute still says that it works.
+  const between = places.filter(({ t }) => cpuOf.has(t.id) && !rows.some((x) => x.t.id === t.id)).map(({ t, i }) => ({ t, i, ps: [], pids: [] }));
+  const candidates: GovernorCandidate[] = [...rows, ...between].map((x) => {
+    const pids = x.pids;
+    const live = cpuOf.get(x.t.id)?.live ?? 0;
     const locked = holdTheBox(x.ps, walks);
-    // Only shell out to `ps` when CPU is genuinely elevated (>= 65%) or already monitoring a frozen task
-    const cpuPct = busy3 >= 65 ? cpuPctOfPids(pids) : 0;
     return {
       task_id: x.t.id,
       title: x.t.title,
       orderIndex: x.i,
       inTurn: inTurn.has(x.t.id),
       locked,
-      cpuPct,
+      cpuPct: live,
+      restPct: (cpuOf.get(x.t.id)?.all ?? 0) - live + (cpuOf.get(review(x.t.id))?.all ?? 0),
       pids,
     };
   });
@@ -439,6 +440,8 @@ function governorLoop() {
     cores,
     ramAvailMb,
     psiMemSome,
+    psiCpuSome,
+    startedAt,
     pressure: hetznerPressure,
     running: candidates,
     stopped,

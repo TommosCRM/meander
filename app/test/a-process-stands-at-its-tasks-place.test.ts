@@ -128,7 +128,8 @@ describe("5. the thaw goes by the order, highest first", () => {
   });
 
   test("while the higher one has to wait for free cores, a lower one back in turn does not go first", () => {
-    expect(decideGovernor({ ...base, busy1: 65, busy3: 65, busyNow: 65 }).action).toBe("none");
+    // 72 %, not 65: since 24 Dec 2026 the first one comes back under 70 % when no other task works beside task one.
+    expect(decideGovernor({ ...base, busy1: 72, busy3: 72, busyNow: 72 }).action).toBe("none");
   });
 
   test("no flapping: a thaw comes a minute after a freeze at the earliest, and a thawed task is not frozen again for 5 minutes", () => {

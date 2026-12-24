@@ -201,10 +201,11 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
   `turn`, `first`).
 - When the cores are more than 80% busy for three minutes it pauses the lowest first: the processes of no task, then the lowest
   task of the order up; task one never (Yura, 16 Dec 13:25). A process is a task's by its folder or its parents' (the task's
-  `trees`/`dirs`, a worktree a live builder's brief names, an open PR's branch, a folder `wt-<id>`), or by a PR a command of
-  its chain names (`merge-with-the-lock.sh 3750`), or by a commit they name that one worktree stands on (`…/review-<commit>/review`, a
-  reader whose parents are gone). A bare name in `trees` or `dirs` is that folder beside the repository. `cores.json` names each
-  process of no task: its command and folder.
+  `trees`/`dirs`, a worktree a live builder's brief names, an open PR's branch, a folder `wt-<id>`), or by a PR a script
+  of its chain is run for (`merge-with-the-lock.sh 3750`), or by a commit its folders name that one worktree stands on
+  (`…/review-<commit>/review`, a reader whose parents are gone). What the text of a command names says nothing (23 Dec 2026: the
+  reviewer's `peer-ask` named a builder's worktree and stood frozen with it for two hours). A bare name in `trees` or `dirs` is that
+  folder beside the repository. `cores.json` names each process of no task: its command and folder.
 - A task of the order stands at its place whatever its `status` word is, but `done` (22 Dec 2026: the chat was still `new`, and its
   review stood frozen 18 minutes as «no task»). The first `running` task and each one above it are never frozen.
 - A process frozen as «no task» goes to its task when the task is known: thawed when that task runs, frozen with it when it stands.
@@ -224,6 +225,12 @@ One rule says which tasks of the owner's order may work now: `daemon/the-turn.mj
 - A move of a process that failed stands in the log of `cores.json` with its reason, once.
 - The thaw goes by the order, highest first, 10 seconds apart while the last 10 seconds show free cores (under 55%). Against
   flapping: a thaw comes at least 60 seconds after a freeze, and a thawed task is not frozen again for 5 minutes.
+- The first stopped task of the order comes back also under 70% (busy3 and busy1) while no other task below task one takes half a core,
+  one at a time; not with the PSI of the CPU from 30, nor short of RAM, nor for the processes of no task (23 Dec 2026, 23:20: about 70%
+  of the box was work no pause holds, busy3 never fell under 55%, and nine tasks stood while only task one worked). A box that is nearly
+  full gives that task about 5 minutes of work, then 3 of pause.
+- The CPU of a task is what its processes, the ended ones too, used in the last minute (`/proc/<pid>/stat` between the
+  looks), not `ps pcpu`, the average of their whole life: that one read 21% for a group that took 275% (24 Dec 2026).
 - A builder may start for a task in the turn: for the first task that does not pass the turn on at any load, for a task above
   it only while the governor reads no pressure: busy3 (in at 80%, out under 55%), PSI of the CPU (in at 30, out under 15), 10 GiB
   of free RAM. The 1-minute load decides nothing (Yura, 19 Dec 2026): it is a number in a text, and the hook's fallback (under 70%

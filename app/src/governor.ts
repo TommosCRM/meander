@@ -21,6 +21,8 @@ export const GOVERNOR_DEFAULTS = {
   cpuHighPct: 80,        // enter CPU pressure when 3-min busy >= 80%
   cpuFreezeFloorPct: 75, // NEVER order-freeze below 75% 3-min busy!
   cpuLowPct: 55,         // exit CPU pressure & unfreeze below 55%
+  returnCpuPct: 70,      // under it (busy3 and busy1) the first stopped task comes back while no other task below task one is heavy
+  heavyTaskPct: 50,      // a task is heavy from half a core: such a one is paused, and holds the return of the next
   // No rule by load1 (Yura, 19 Dec): busy3, PSI and the RAM floor decide; the load is a number in a text.
   // Memory hysteresis (cgroup.freeze does NOT free RAM!)
   ramAvailLowMb: 10_240,    // < 10 GiB available -> refuse new heavy build slots & warn
@@ -97,6 +99,8 @@ export type GovernorCandidate = {
   inTurn: boolean;
   locked: boolean;
   cpuPct: number;
+  /** The rest of its CPU, work beside task one that a pause would not hold: its reviews, and its processes that ended in the last minute. */
+  restPct?: number;
   pids: number[];
 };
 
@@ -122,11 +126,15 @@ export function decideGovernor(input: {
   cores: number;
   ramAvailMb: number;
   psiMemSome: number | null;
+  /** The raw PSI of the CPU: «pressure» stays «cpu» from 80% down to 55%, where the first stopped task may come back. */
+  psiCpuSome?: number | null;
   pressure: PressureState;
   running: GovernorCandidate[];
   stopped: StoppedEntry[];
   lastGlobalActionAt: number;
   lastTaskActionAt: Record<string, number>;
+  /** When the guard started: in its first minute its looks do not fill the minute that says who is heavy. */
+  startedAt?: number;
   /** The CPU of the last 10 seconds, and what the last action was: a thaw may follow a thaw quickly. */
   busyNow?: number;
   lastGlobalAction?: "freeze" | "unfreeze" | null;
@@ -139,7 +147,7 @@ export function decideGovernor(input: {
   //    Wait: an `order`-frozen task may unfreeze as soon as it is back in turn OR CPU is comfortably idle (< 55%)!
   //    By the order, highest first: the top one alone is judged, so a lower one never passes it (22 Dec 22:51: places 2 to 4 were
   //    inside their 5 minutes, and the lowest was thawed first). The 5 minutes hold a FREEZE after a thaw, never a thaw: with the
-  //    minute after a freeze and the 80/55 band that is the whole guard against flapping.
+  //    minute after a freeze and the 80/55 band (80/70 for the one task beside task one) that is the whole guard against flapping.
   //    A thaw follows a thaw after 10 s when the last 10 s show free cores; a full minute each kept the fourth frozen for 3 more.
   const canThaw = canGlobal || (input.lastGlobalAction === "unfreeze" && now - lastGlobalActionAt >= GOVERNOR_DEFAULTS.thawStepMs && (input.busyNow ?? 100) < GOVERNOR_DEFAULTS.cpuLowPct);
   if (stopped.length > 0 && canThaw) {
@@ -153,7 +161,16 @@ export function decideGovernor(input: {
     const row = running.find((r) => r.task_id === s.task);
     const taskOne = row?.orderIndex === 0; // the task above it is done, or the order changed: task one never stands frozen
     const backInTurn = row?.inTurn ?? true;
-    if (taskOne || cpuComfortable || (s.why === "order" && backInTurn && busy3 < GOVERNOR_DEFAULTS.cpuFreezeFloorPct)) {
+    const backByOrder = s.why === "order" && backInTurn && busy3 < GOVERNOR_DEFAULTS.cpuFreezeFloorPct;
+    // About 70% of the box is work that no pause holds (gates, deploys, browsers), so busy3 may stay over 55% for hours (23 Dec 2026, 23:20:
+    // nine tasks stood and only task one worked). So one task of the order works beside task one: the first one, a full minute after the last move.
+    const ofTheOrder = (c?: GovernorCandidate) => !!c && c.orderIndex > 0 && c.orderIndex < 998;
+    const alone = !running.some((c) => ofTheOrder(c) && c.cpuPct + (c.restPct ?? 0) >= GOVERNOR_DEFAULTS.heavyTaskPct && !stopped.some((x) => x.task === c.task_id));
+    const besideTaskOne = canGlobal && now - (input.startedAt ?? 0) >= GOVERNOR_DEFAULTS.globalCooldownMs && ofTheOrder(row) && alone
+      && busy3 < GOVERNOR_DEFAULTS.returnCpuPct && busy1 < GOVERNOR_DEFAULTS.returnCpuPct
+      && (input.psiCpuSome ?? 0) < GOVERNOR_DEFAULTS.psiCpuHigh
+      && pressure !== "ram" && pressure !== "both" && ramAvailMb >= GOVERNOR_DEFAULTS.ramAvailLowMb;
+    if (taskOne || cpuComfortable || backByOrder || besideTaskOne) {
       return {
         action: "unfreeze",
         task_id: s.task,
@@ -163,7 +180,9 @@ export function decideGovernor(input: {
           ? `ядра свободны (busy3=${Math.round(busy3)}%, load=${load1.toFixed(2)})`
           : taskOne
             ? `первая в очереди (busy3=${Math.round(busy3)}%)`
-            : `вернулась в очередь (busy3=${Math.round(busy3)}%)`,
+            : backByOrder
+              ? `вернулась в очередь (busy3=${Math.round(busy3)}%)`
+              : `кроме первой задачи никто тяжёлый не работает (busy3=${Math.round(busy3)}%)`,
       };
     }
   }
@@ -172,7 +191,7 @@ export function decideGovernor(input: {
   //    Never freeze at busy3 = 31% (the 23:02 bug!). Never freeze task #1 or locked processes.
   if (canGlobal && busy3 >= GOVERNOR_DEFAULTS.cpuFreezeFloorPct) {
     const candidates = running
-      .filter((c) => c.orderIndex > 0 && !c.locked && c.pids.length > 0 && c.cpuPct >= 50 && !stopped.some((s) => s.task === c.task_id) && canTask(c.task_id))
+      .filter((c) => c.orderIndex > 0 && !c.locked && c.pids.length > 0 && c.cpuPct >= GOVERNOR_DEFAULTS.heavyTaskPct && !stopped.some((s) => s.task === c.task_id) && canTask(c.task_id))
       .sort((a, b) => {
         // Out-of-turn first, then lowest priority (highest orderIndex)
         if (a.inTurn !== b.inTurn) return a.inTurn ? 1 : -1;
@@ -310,6 +329,71 @@ type CpuSample = { idle: number; all: number };
 export function sampleProcStat(): CpuSample {
   const parts = readFileSync("/proc/stat", "utf8").split("\n")[0]!.trim().split(/\s+/).slice(1).map(Number);
   return { idle: (parts[3] ?? 0) + (parts[4] ?? 0), all: parts.reduce((a, b) => a + b, 0) };
+}
+
+/**
+ * The CPU of each group of processes (a task) over the last minute, in % of one core, from the change of /proc/<pid>/stat between the looks.
+ * all: every process of the group, also one that has ended; live: what those that live now used, with their ended children.
+ * The «pcpu» of ps is the average of a process's whole life: on 24 Dec 2026 a group that took 275 % read 21 %. A test worker may live
+ * 2 s, less than a look: its parent brings its CPU when it ends (cutime, cstime), less what the looks already counted of it.
+ * A group that began to work inside the minute is measured from there, over 15 s at least. An old process at its first look says nothing yet.
+ */
+export function aCpuReader(proc = "/proc", windowS = 60, leastS = 15) {
+  type Seen = { start: number; own: number; kids: number; parent: number; of: string };
+  type Work = { by: number; from: number; at: number; used: number };
+  const seen = new Map<number, Seen>(), work = new Map<string, Work[]>();
+  /** By living parent: what the looks counted of its processes that ended, until it brings that a second time. With no parent here nobody will. */
+  const counted = new Map<number, Array<{ at: number; used: number }>>();
+  let last = -Infinity;
+  const push = <K, T>(m: Map<K, T[]>, k: K, v: T) => { const l = m.get(k); if (l) l.push(v); else m.set(k, [v]); };
+  return (ps: Array<{ pid: number; of: string }>): Map<string, { all: number; live: number }> => {
+    let up = 0;
+    try { up = Number(readFileSync(`${proc}/uptime`, "utf8").split(" ")[0]); } catch { return new Map(); }
+    const here = new Map<number, Seen>();
+    for (const { pid, of } of ps) {
+      try {
+        // After the name, which may hold spaces and brackets: the parent; utime, stime, cutime, cstime and the start, in ticks of 1/100 s.
+        const f = readFileSync(`${proc}/${pid}/stat`, "utf8").replace(/^.*\)\s+/s, "").split(" ").map(Number);
+        here.set(pid, { start: f[19]! / 100, own: (f[11]! + f[12]!) / 100, kids: (f[13]! + f[14]!) / 100, parent: f[1]!, of });
+      } catch {}
+    }
+    for (const [pid, was] of seen) {
+      if (here.get(pid)?.start === was.start) continue;
+      let heir = was.parent;
+      while (!here.has(heir) && seen.has(heir)) heir = seen.get(heir)!.parent;
+      if (!here.has(heir)) heir = -1;
+      else push(counted, heir, { at: up, used: was.own + was.kids });
+      for (const w of work.get(was.of) ?? []) if (w.by === pid) w.by = heir;
+    }
+    for (const [pid, p] of here) {
+      const was = seen.get(pid), known = was?.start === p.start;
+      // Older than the last look and not in it, or old at the first look of all: what it used is not of now.
+      if (!known && (last === -Infinity ? up - p.start > windowS : p.start < last - 1)) continue;
+      let kids = known ? p.kids - was!.kids : p.kids;
+      const twice = counted.get(pid) ?? [];
+      while (kids > 0 && twice.length) {
+        const off = Math.min(kids, twice[0]!.used);
+        kids -= off; twice[0]!.used -= off;
+        if (twice[0]!.used < 0.005) twice.shift(); else break;
+      }
+      const used = (known ? p.own - was!.own : p.own) + Math.max(0, kids);
+      if (used > 0) push(work, p.of, { by: pid, from: known ? last : p.start, at: up, used });
+    }
+    seen.clear();
+    for (const [pid, p] of here) seen.set(pid, p);
+    last = up;
+    for (const [pid, l] of counted) { const left = l.filter((x) => x.at > up - windowS); if (left.length && here.has(pid)) counted.set(pid, left); else counted.delete(pid); }
+    const out = new Map<string, { all: number; live: number }>();
+    for (const [of, was] of work) {
+      const w = was.filter((x) => x.at > up - windowS);
+      if (!w.length) { work.delete(of); continue; }
+      work.set(of, w);
+      const secs = Math.max(leastS, up - Math.max(up - windowS, Math.min(...w.map((x) => x.from))));
+      const pct = (l: Work[]) => (l.reduce((s, x) => s + x.used, 0) / secs) * 100;
+      out.set(of, { all: pct(w), live: pct(w.filter((x) => x.by !== -1)) });
+    }
+    return out;
+  };
 }
 
 export function parseMeminfo(text: string): { ramTotalMb: number; ramAvailMb: number; swapTotalMb: number; swapUsedMb: number } {
@@ -538,9 +622,9 @@ export function factsOfProcess(pid: number, proc = "/proc"): ProcessFacts | null
   } catch { return null; }
 }
 
-/** The commands the guard counts as heavy, by their text. Not an LLM's prompt (agy) nor meander-cli, whose text may only name «vitest». */
+/** The commands the guard counts as heavy, by their text. Not an LLM's prompt (agy), a letter to a peer (peer-ask) nor meander-cli, whose text may only name «vitest». */
 const HEAVY = /vitest|\btsc\b|next build|eslint|playwright|review-before-push/;
-const isHeavy = (cmd: string) => HEAVY.test(cmd) && !/\bagy(?:-auto)?\b|meander-cli\b/.test(cmd);
+const isHeavy = (cmd: string) => HEAVY.test(cmd) && !/\bagy(?:-auto)?\b|meander-cli\b|\/peer-(?:ask|reply)\b/.test(cmd);
 
 const nameOf = (arg = "") => arg.slice(arg.lastIndexOf("/") + 1);
 // A shell, or a program that only starts another and waits for it.
@@ -614,7 +698,7 @@ export function reviewsByTask(ownedTaskFn: (p: ProcessFacts) => string | null, p
   for (const r of reviews) {
     if (inOne(box.all.get(r.parent))) continue;
     let task: string | null = null;
-    // Its own folder is the worktree that is reviewed; a process it runs may name the commit.
+    // Its own folder is the worktree that is reviewed; a process it runs may stand in the folder of the commit.
     for (const p of treeOf(r, box)) { const f = factsOfProcess(p.pid, proc); if (f && (task = ownedTaskFn(f))) break; }
     for (const pid of withTheirShells([r], box, works)) out.set(pid, task);
   }
