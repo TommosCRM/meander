@@ -1,54 +1,101 @@
 import { expect, it } from "bun:test";
 
-// The phone app draws what the pane draws (Yura, 16 Dec 2026, 13:25 and 18:06): a task whose id is in «paused» stands in
-// the group «Hold», under the approved list, with its first «Ждёт: …» line and «Запуск»; a row of the order says «Hold».
-// web/app.ts runs in a browser; here it runs against a stand-in of the few browser objects it touches.
+// TOM-53: Meander UI is a thin remote control. Frozen tasks.json rows and backlog sections
+// are never rendered; the live backlog lives in Linear. Default landing view is «Пульт» (waiting).
 type Handler = (e: unknown) => unknown;
 const root = { innerHTML: "", click: null as Handler | null, addEventListener(_: string, f: Handler) { this.click = f; } };
+const asking = { innerHTML: "", addEventListener() {} };
+const shipNow = { innerHTML: "", addEventListener() {} };
 let stream: { onmessage?: (m: { data: string }) => void } = {};
 const g = globalThis as Record<string, unknown>;
 Object.assign(g, {
-  document: { getElementById: () => root },
+  document: { getElementById: (id: string) => (id === "questions" ? asking : id === "ship-now" ? shipNow : root) },
   window: {},
   navigator: {},
   EventSource: class { constructor() { stream = this as typeof stream; } },
 });
 const realInterval = g.setInterval;
 g.setInterval = () => 0;
-await import("../web/app.ts");
+await import("../web/app.ts?remote-only" as string);
 g.setInterval = realInterval;
 
 const press = async (act: string, id: string) => { await root.click!({ target: { closest: () => ({ dataset: { act, id }, disabled: false }) } }); };
-const task = (id: string, title: string, status: string, left: string[] = []) => ({ id, title, status, note: "", source: "", explain: "", check: "", asks: [], steps: [], prs: [], left });
+const task = (id: string, title: string, status: string, asks: string[] = [], left: string[] = []) =>
+  ({ id, title, status, note: "", source: "", explain: "", check: "", asks, steps: [], prs: [], left });
 const view = {
-  tasks: [task("a", "Alpha", "running"), task("c", "Casa", "blocked", ["Фронт: строки", "Ждёт: Wintermute — её форма"]), task("e", "Outreach", "blocked", ["Ждёт: прогрев ящика"]), task("d", "Delta", "new")],
-  words: { approved: ["a", "c"], paused: ["c", "e"], started: [], checked: [], declined: [] },
-  live: { at: "", error: "", tasks: {} }, error: "", conflicts: [],
+  tasks: [
+    task("TOM-51", "Frozen TOM-51 task", "running", ["Old frozen ask?"]),
+    task("TOM-3", "Frozen TOM-3 task", "blocked", [], ["Ждёт: Wintermute — её форма"]),
+    task("TOM-4", "Frozen TOM-4 task", "new"),
+    task("TOM-7", "Frozen TOM-7 task", "done"),
+  ],
+  words: { approved: ["TOM-51", "TOM-3"], paused: ["TOM-3"], started: [], checked: [], declined: [] },
+  live: {
+    at: new Date().toISOString(),
+    error: "",
+    tasks: {},
+    box: { at: new Date().toISOString(), busy1: 24, busy3: 22, load: 1.5, cores: 8, verdict: "ядра свободны", stopped: [] },
+  },
+  error: "",
+  conflicts: [],
+  questions: [],
+  shipNow: [],
+  gatesPrs: [],
+  hosts: [
+    {
+      host: "hetzner",
+      ts: Date.now(),
+      ok: true,
+      error: null,
+      cores: 8,
+      cpu_pct: 24,
+      cpu_avg3_pct: 22,
+      load1: 1.5,
+      load5: 1.4,
+      psi_cpu_some: 1,
+      psi_mem_some: 0,
+      ram_total_mb: 64_000,
+      ram_avail_mb: 42_000,
+      swap_total_mb: 16_000,
+      swap_used_mb: 1_000,
+      disk_free_gb: 120,
+      gates_running: false,
+      slots_total: 4,
+      slots_busy: 0,
+      verdict: "ядра свободны",
+      pressure: "ok",
+      hogs: [],
+    },
+  ],
+  events: [{ id: 1, ts: Date.now(), kind: "daemon_start", task_id: null, host: "hetzner", actor: "meander-v2", summary: "Meander started" }],
 };
 
-it("Hold stands under the approved list: its rows carry no number, say what they wait for and offer «Запуск»", () => {
+it("never renders frozen tasks.json rows or backlog sections, and does not count frozen asks in waiting badge", () => {
   stream.onmessage!({ data: JSON.stringify(view) });
   const h = root.innerHTML;
-  const at = (s: string) => h.indexOf(s);
-  expect(at("<h2>Утверждено (1)</h2>")).toBeGreaterThan(-1);
-  expect(at("<h2>Hold (2)</h2>")).toBeGreaterThan(at("<h2>Утверждено (1)</h2>"));
-  expect(at("<h2>Ждёт вашего утверждения (1)</h2>")).toBeGreaterThan(at("<h2>Hold (2)</h2>"));
-  const hold = h.slice(at("<h2>Hold (2)</h2>"), at("<h2>Ждёт вашего утверждения"));
-  expect(hold).toContain("Ждёт: Wintermute — её форма");
-  expect(hold).toContain("Ждёт: прогрев ящика");
-  expect(hold).not.toContain("Фронт: строки");
-  expect(hold).toContain('data-act="start" data-id="c">Запуск</button>');
-  expect(hold).toContain('data-act="start" data-id="e">Запуск</button>');
-  expect(hold).not.toMatch(/\d\. /);
-  expect(h).not.toContain("2. ");
-  expect(h).not.toContain("⏸");
+  for (const stale of ["TOM-51", "TOM-3", "TOM-4", "TOM-7", "Frozen TOM-51", "Утверждено", "Hold (", "Ждёт вашего утверждения", "Готово, проверяй", "Завершено", "Отказано", "Очередь", "Ждёт Юрия"]) {
+    expect(h).not.toContain(stale);
+  }
 });
 
-it("an opened row of the order offers «Hold», never «Пауза»; an opened row in Hold offers no approval and no order", async () => {
-  await press("open", "a");
-  expect(root.innerHTML).toContain('data-act="pause" data-id="a">Hold</button>');
-  expect(root.innerHTML).not.toContain("Пауза");
-  await press("open", "e");
-  const hold = root.innerHTML.slice(root.innerHTML.indexOf("<h2>Hold"), root.innerHTML.indexOf("<h2>Ждёт вашего"));
-  for (const act of ["approve", "decline", "up", "down", "drop", "pause"]) expect(hold).not.toContain('data-act="' + act + '"');
+it("lands on Пульт with prominent 1-tap Linear link, empty waiting card, and hardware summary", () => {
+  stream.onmessage!({ data: JSON.stringify(view) });
+  const h = root.innerHTML;
+  expect(h).toContain('href="https://linear.app/tommos/team/TOM/active"');
+  expect(h).toContain("Живой бэклог — в Linear");
+  expect(h).toContain('class="tab active" data-act="tab" data-id="waiting">Пульт</button>');
+  expect(h).toContain("Ничего не ждёт Юрия");
+  expect(h).toContain("Hetzner");
+  expect(h).toContain("ядра свободны");
+});
+
+it("switches cleanly between Серверы, Лента, and Пульт tabs", async () => {
+  await press("tab", "servers");
+  expect(root.innerHTML).toContain("HETZNER");
+  expect(root.innerHTML).toContain("Замороженные cgroup");
+  await press("tab", "feed");
+  expect(root.innerHTML).toContain("Лента событий (1)");
+  expect(root.innerHTML).toContain("Meander started");
+  await press("tab", "waiting");
+  expect(root.innerHTML).toContain("Ничего не ждёт Юрия");
 });

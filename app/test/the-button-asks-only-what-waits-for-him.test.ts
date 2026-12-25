@@ -95,43 +95,20 @@ g.setInterval = realInterval;
 describe("the phone", () => {
   const view = (questions: object[], paused: string[] = []) => ({ tasks: TASKS.map((t) => ({ note: "", source: "", explain: "", check: "", steps: [], prs: [], left: [], ...t })), words: { approved: TASKS.map((t) => t.id), paused, started: [], checked: [], declined: [] }, live: { at: "", error: "", tasks: {} }, error: "", conflicts: [], questions });
   const look = (questions: object[] = [], paused: string[] = []) => stream.onmessage!({ data: JSON.stringify(view(questions, paused)) });
-  const row = (id: string) => root.innerHTML.split('<div class="row').find((r) => r.includes('data-act="open" data-id="' + id + '"'))!;
-  const opened = async (id: string) => { if (!row(id).startsWith(" open")) await root.click!({ target: { closest: () => ({ dataset: { act: "open", id }, disabled: false }) } }); return row(id); };
-  const BUTTON = "Задать вопрос", READY = "Ответить на вопрос";
 
-  it("a blocked task that waits for another says whom, closed and opened, in no red and with no button", async () => {
+  it("never renders frozen tasks.json rows in the remote UI and ignores their asks in the waiting counter", () => {
     look();
-    expect(row("peer")).toContain("Ждёт: Тойто — две правки цены");
-    expect(row("left")).toContain("Ждёт: Тойто сдаёт CI");
-    for (const id of ["peer", "left"]) { const r = await opened(id); expect(r).not.toContain(BUTTON); expect(r).not.toContain('class="red"'); }
-    expect(row("left")).toContain("Ждёт: Фронт — картинка");
+    for (const stale of ["Peer", "Left", "His", "Word", "Тойто: две правки цены", "Ждёт: Юра, какой порог брать", "Ждёт Юрия"]) {
+      expect(root.innerHTML).not.toContain(stale);
+    }
+    expect(asking.innerHTML).toBe("");
   });
-  it("his ask is red and has the button; another's ask beside it is not red", async () => {
-    look();
-    const r = await opened("his");
-    expect(r).toContain(BUTTON);
-    expect(r).toContain('<p class="red">? Какой порог?</p>');
-    expect(r).not.toContain('<p class="red">? Тойто');
-  });
-  it("a line «Ждёт: Юра …» is red and brings the button, in the order and on Hold", async () => {
-    look();
-    expect(await opened("word")).toContain(BUTTON);
-    expect(row("word")).toContain('<span class="red">Word</span>');
-    expect(row("word")).toContain('<p class="red">? Ждёт: Юра, какой порог брать</p>');
-    look([], ["word"]);
-    expect(row("word")).toContain(BUTTON);
-    expect(row("word").split("Ждёт: Юра, какой порог брать")).toHaveLength(2);
-  });
-  it("an open question of the task brings the button, in the order and on Hold; with none there is no button", async () => {
-    look();
-    expect(await opened("open")).not.toContain(BUTTON);
+
+  it("surfaces open questions from questions.json on top of the phone", () => {
     look([{ ...QUESTION, title: "Open" }]);
-    expect(await opened("open")).toContain(READY);
-    expect(await opened("none")).not.toContain(BUTTON);
-    look([{ ...QUESTION, title: "Open" }], ["open", "peer"]);
-    expect(await opened("open")).toContain(READY);
-    const held = await opened("peer");
-    expect(held).not.toContain(BUTTON);
-    expect(held).toContain("Ждёт: Тойто — две правки цены");
+    expect(asking.innerHTML).toContain("Берём А?");
+    expect(asking.innerHTML).toContain("Open");
+    expect(root.innerHTML).toContain("Ждёт Юрия 1");
+    expect(root.innerHTML).toContain("вопросы: 1");
   });
 });
