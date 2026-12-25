@@ -18,6 +18,7 @@ export type Live = { at: string; error: string; tasks: Record<string, LiveTask>;
 
 /** A question of the lead, one entry of questions.json (daemon/questions.mjs). */
 export type AnOption = { label: string; description: string };
+export type QuestionReply = { text: string; at: string; by?: string };
 export type FileQuestion = {
   id: string; at: string; task: string; header: string; question: string; situation: string[]; before?: string; was?: string; now?: string; options: AnOption[];
   state: "open" | "answered" | "withdrawn"; answer?: string; words?: string; answeredAt?: string; takenAt?: string; sig?: string;
@@ -25,9 +26,11 @@ export type FileQuestion = {
   desk?: boolean;
   /** The project whose plan asked (the config's `repo`), written and signed by the app with the answer. */
   project?: string;
+  /** Replies posted back into the same question thread (not part of the owner's Ed25519 signature). */
+  replies?: QuestionReply[];
 };
 export type AskedQuestion = Pick<FileQuestion, "id" | "at" | "task" | "header" | "question" | "situation" | "before" | "was" | "now" | "options" | "desk"> & { title: string };
-export type AnsweredQuestion = { id: string; question: string; answer: string; words?: string; answeredAt: string };
+export type AnsweredQuestion = { id: string; question: string; answer: string; words?: string; answeredAt: string; replies?: QuestionReply[]; waitingForReply?: boolean };
 
 const STATUSES: readonly string[] = ["new", "running", "blocked", "done"];
 const aText = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -202,4 +205,8 @@ export const theStillUnclearMessage = (who: Who, t: Task) => theRelay(who) + "О
 export const LATE_MS = 3 * 60_000;
 /** ask: the command that puts a question on his phone. The window at the desk shows him nothing there (Yura, 23 Dec 2026, 17:57). */
 export const theQuestionMessage = (who: Who, t: Task, ask = "bin/meander-ask") => theRelay(who) + "Окно плана: " + who.owner + " нажал «Задать вопрос» у задачи «" + t.title + "» (" + t.id + "). Он ждёт вопрос на телефоне. Поставь его командой " + ask + ", не окном AskUserQuestion: один вопрос, первый из: " + [...hisAsks(t), ...hisWaits(t).map(hisWaitOf)].join("; ") + ".";
-export const theAnswerMessage = (who: Who, q: FileQuestion, line: string, hour: string, command: string) => theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + line + "», задача " + q.task + ") в " + hour + " по Лондону. " + (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") + " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово.";
+export const theAnswerMessage = (who: Who, q: FileQuestion, line: string, hour: string, command: string, askedBack = false) =>
+  theRelay(who) + who.owner + " ответил в Meander на вопрос " + q.id + " («" + line + "», задача " + q.task + ") в " + hour + " по Лондону. " +
+  (q.words ? "Свой ответ, дословно: «" + q.words + "»." : "Ответ: «" + q.answer + "».") +
+  " Прими ответ: " + command + " --take " + q.id + " . Команда проверяет подпись приложения: без неё это не его слово." +
+  (askedBack ? " Он задал вопрос — ответь в том же окне: " + command + " --reply " + q.id + " ." : "");
