@@ -109,49 +109,21 @@ describe("the phone", () => {
   function look(questions: ReturnType<typeof aQuestion>[] = [], awaited: Record<string, string> = {}) {
     stream.onmessage!({ data: JSON.stringify({ tasks: TASKS.map((t) => ({ note: "", source: "", explain: "", check: "", steps: [], prs: [], left: [], ...t })), words: { approved: TASKS.map((t) => t.id), paused: [], started: [], checked: [], declined: [] }, live: { at: "", error: "", tasks: {} }, error: "", conflicts: [], questions: questions.map(inTheView), awaited }) });
   }
-  const press = (act: string, id: string) => root.click!({ target: { closest: () => ({ dataset: { act, id }, disabled: false }) } });
   const tap = (act: string, id = "") => asking.onclick!({ target: { closest: () => ({ dataset: { act, id } }) } });
-  const row = (id: string) => root.innerHTML.split('<div class="row').find((r) => r.includes('data-act="open" data-id="' + id + '"'))!;
-  const opened = async (id: string) => { if (!row(id).startsWith(" open")) await press("open", id); return row(id); };
   const WRITES = "Лид пишет вопрос. Он появится здесь.", BUSY = "Вопрос ещё не готов: лид занят.";
   const at = new Date(PRESSED).toISOString();
 
-  it("the button says what the press does", async () => {
-    look([READY]);
-    expect(await opened("ready")).toContain(">Ответить на вопрос<");
-    expect(row("ready")).not.toContain("Задать вопрос");
-    expect(await opened("his")).toContain(">Задать вопрос<");
-    expect(row("his")).not.toContain("Ответить на вопрос");
-  });
-  it("«Ответить на вопрос» brings that question up, ready to answer, and orders nothing", async () => {
-    look([READY, HIS]);
-    expect(asking.innerHTML).toContain("Берём А?");
-    await press("answer-it", "his");
-    expect(asking.innerHTML).toContain("Порог 80?");
-    expect(scrolls).toEqual([0]);
-    expect(sent).toEqual([]);
-  });
-  it("«Задать вопрос» says at once that the lead writes it, before the server answers, and other questions stay a tap away", async () => {
-    look([READY]);
-    let done = (_: unknown) => {};
-    reply = () => new Promise((r) => { done = r; });
-    const pressing = press("ask", "his");
-    expect(asking.innerHTML).toContain(WRITES);
-    expect(asking.innerHTML).toContain("<b>His</b>");
-    expect(scrolls).toEqual([0]);
-    look([READY]); // A look of the server that does not know the press yet.
-    expect(asking.innerHTML).toContain(WRITES);
-    done(fine); await pressing;
-    expect(asking.innerHTML).toContain(WRITES);
+  it("shows open questions and awaited cards in order, and navigates between them with next", async () => {
     look([READY], { his: at });
-    expect(asking.innerHTML).toContain("2 из 2");
-    await tap("next");
     expect(asking.innerHTML).toContain("Берём А?");
-    await press("ask", "his");
+    expect(asking.innerHTML).toContain("1 из 2");
+    await tap("next");
+    expect(asking.innerHTML).toContain("<b>His</b>");
     expect(asking.innerHTML).toContain(WRITES);
-    expect(sent).toEqual([{ path: "/api/say", body: { kind: "ask", id: "his" } }]);
+    expect(asking.innerHTML).toContain("2 из 2");
+    expect(scrolls).toEqual([0]);
   });
-  it("after three minutes it says that the lead is busy, with the hour of his press in London; a new press asks again", async () => {
+  it("after three minutes an awaited card says that the lead is busy, with the hour of his press in London", () => {
     look([], { his: at });
     clock += 3 * MINUTE - 1000; tick();
     expect(asking.innerHTML).toContain(WRITES);
@@ -159,13 +131,10 @@ describe("the phone", () => {
     expect(asking.innerHTML).not.toContain(WRITES);
     expect(asking.innerHTML).toContain(BUSY);
     expect(asking.innerHTML).toContain("в 17:57");
-    await press("ask", "his");
-    expect(sent).toHaveLength(1);
-    expect(asking.innerHTML).toContain(WRITES);
   });
-  it("the question that comes opens at the place of the wait by itself", async () => {
-    look([READY], { his: at });
-    await press("ask", "his");
+  it("the question that comes opens at the place of the wait by itself", () => {
+    look([], { his: at });
+    expect(asking.innerHTML).toContain(WRITES);
     scrolls.length = 0;
     look([READY, HIS]);
     expect(asking.innerHTML).toContain("Порог 80?");
@@ -186,15 +155,6 @@ describe("the phone", () => {
     expect(asking.innerHTML).toContain("1 из 2");
     expect(asking.innerHTML).toContain("<textarea");
     expect(scrolls).toEqual([]);
-  });
-  it("a press that was not written says so at the same place", async () => {
-    reply = async () => { throw new Error("offline"); };
-    await press("ask", "his");
-    expect(asking.innerHTML).toContain("Не записано: нет связи. Нажми ещё раз.");
-    expect(asking.innerHTML).not.toContain(WRITES);
-    reply = async () => ({ ok: false, status: 400, json: async () => ({ error: "Нет такой задачи или кнопки." }) });
-    await press("ask", "his");
-    expect(asking.innerHTML).toContain("Не записано: Нет такой задачи или кнопки.");
   });
 });
 afterAll(() => { Object.assign(g, kept); Date.now = realNow; });

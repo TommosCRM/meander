@@ -1,7 +1,11 @@
-// Meander v2 PWA — real-time 4-tab view (Очередь / Сейчас / Серверы / Лента) over SSE.
-import { LATE_MS, barOf, canDecline, hisAsks, hisWaits, othersAsks, sectionsOf, waitsForHim, whomItWaitsFor, type AnsweredQuestion, type AskedQuestion, type Live, type Step, type Task, type Words } from "../src/plan";
+// Meander thin remote control PWA — 3-tab view (Пульт / Серверы / Лента) over SSE.
+// Live backlog lives in Linear; Meander keeps questions (meander-ask), Passkey «Выпустить сейчас»,
+// TommosCRM/gates PR approvals, and Hetzner/Oracle hardware telemetry.
+import { LATE_MS, type AnsweredQuestion, type AskedQuestion, type Live, type Task, type Words } from "../src/plan";
 import { get as getPasskeyAssertion } from "./webauthn";
 import { runShipNowPress, type ShownShipNowCard } from "./ship-now-verify";
+
+const LINEAR_URL = "https://linear.app/tommos/team/TOM/active";
 
 type ShipNowItem = ShownShipNowCard;
 type GatesPrItem = {
@@ -79,11 +83,11 @@ type FactItem = {
 };
 type View = {
   version?: string;
-  tasks: Task[];
-  words: Words;
+  tasks?: Task[];
+  words?: Words;
   live: Live;
   error: string;
-  conflicts: string[];
+  conflicts?: string[];
   hosts?: HostMetric[];
   leases?: Lease[];
   slots?: Slot[];
@@ -98,24 +102,15 @@ type View = {
   gatesPrs?: GatesPrItem[];
   gatesPrsError?: string;
 };
-type Tab = "queue" | "now" | "servers" | "feed";
+type Tab = "waiting" | "servers" | "feed";
 
 let view: View | null = null;
-let tab: Tab = "queue";
-let chosen = "";
-let told = "";
-let beat = 0;
+let tab: Tab = "waiting";
 let saying = "";
 const FOLD_KEY = "meander.folds";
 const defaultFolds: Record<string, boolean> = {
   gatesPrs: true,
   answered: true,
-  ok: true,
-  hold: true,
-  waits: true,
-  ready: true,
-  done: false,
-  declined: false,
 };
 const loadFolds = (): Record<string, boolean> => {
   try {
@@ -143,7 +138,6 @@ let shipNowBusy = "";
 let shipNowMsg = "";
 const drawnShipNowCards = new Map<string, ShipNowItem>();
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-const SPIN = ["◐", "◓", "◑", "◒"];
 const STALE_MS = 60_000;
 const STALL_MS = 2 * 3600_000;
 const stallInfo = (iso: string | undefined, now: number): { ageMs: number; stalled: boolean } => {
@@ -238,12 +232,16 @@ function drawHeader(v: View, now: number): string {
     ...(v.gatesPrs ?? []).map((pr) => stallInfo(pr.createdAt, now)),
     ...(v.shipNow ?? []).map((s) => stallInfo(s.at, now)),
   ];
-  const taskAskCount = v.tasks.filter((t) => t.status !== "done" && !v.words.declined.includes(t.id) && !(v.questions ?? []).some((q) => q.task === t.id) && waitsForHim(t, [])).length;
-  const waitingTotal = waitSources.length + taskAskCount;
+  const waitingTotal = waitSources.length;
   const stalledCount = waitSources.filter((w) => w.stalled).length;
   if (waitingTotal > 0) chips.push(`<span class="chip warn">Ждёт Юрия ${waitingTotal}</span>`);
   if (stalledCount > 0) chips.push(`<span class="chip bad">Застряло &gt;2ч: ${stalledCount}</span>`);
   if (chips.length) h += `<div class="chips">${chips.join("")}</div>`;
+
+  h += `<a class="linear-cta" href="${LINEAR_URL}" target="_blank" rel="noopener noreferrer">` +
+    `<span class="linear-cta-text"><span class="linear-cta-title">Живой бэклог — в Linear</span>` +
+    `<span class="linear-cta-sub">tommos / TOM · Active</span></span>` +
+    `<span class="linear-cta-arrow" aria-hidden="true">↗</span></a>`;
   h += "</div>";
 
   // Explicit honesty banner (never hides stale/unread facts!)
@@ -262,7 +260,7 @@ function drawHeader(v: View, now: number): string {
 
   const tabBtn = (id: Tab, label: string, count?: number) =>
     `<button class="tab${tab === id ? " active" : ""}" data-act="tab" data-id="${id}">${label}${count !== undefined ? `<span class="badge">${count}</span>` : ""}</button>`;
-  h += `<nav class="tabs">${tabBtn("queue", "Очередь")}${tabBtn("now", "Сейчас", activeLeases || undefined)}${tabBtn("servers", "Серверы")}${tabBtn("feed", "Лента")}</nav>`;
+  h += `<nav class="tabs">${tabBtn("waiting", "Пульт", waitingTotal || undefined)}${tabBtn("servers", "Серверы")}${tabBtn("feed", "Лента")}</nav>`;
   return h;
 }
 
@@ -299,72 +297,36 @@ function drawLeasesAndSlots(v: View, now: number, compact = false): string {
   return h + "</div>";
 }
 
-function drawTaskRow(t: Task, v: View, s: ReturnType<typeof sectionsOf>, number: Map<string, number>, turn: Set<string>, held: Set<string>, declined: Set<string>): string {
-  const w = v.words, l = v.live;
-  const mine = number.has(t.id);
-  const steps = l.tasks[t.id]?.steps.length ? l.tasks[t.id]!.steps : t.steps;
-  const stateOf = () => {
-    if (l.box?.stopped.some((x) => x.task === t.id)) return { mark: "↓", ink: "magenta" };
-    if (l.tasks[t.id]?.working) return { mark: SPIN[beat % 4]!, ink: "green" };
-    if ((v.leases ?? []).some((x) => x.task_id === t.id)) return { mark: SPIN[beat % 4]!, ink: "cyan" };
-    if (turn.has(t.id)) return { mark: "…", ink: "yellow" };
-    return { mark: "·", ink: "dim" };
-  };
-  const inkOf = (x: Step) => (x.done ? "green" : x.red ? "red" : x.runs ? "cyan" : x.waits ? "yellow" : "dim");
-  const cellOf = (x: Step) => (x.done ? "█" : x.runs ? (beat % 2 ? "▓" : "▒") : x.red ? "█" : x.waits ? "…" : "░");
-  const button = (label: string, act: string, id: string, cls = "") => `<button class="act ${cls}" data-act="${act}" data-id="${esc(id)}">${label}</button>`;
+function drawWaiting(v: View, now: number): string {
+  let h = drawLeasesAndSlots(v, now, true);
+  const questions = v.questions ?? [];
+  const shipNow = v.shipNow ?? [];
+  const gatesPrs = v.gatesPrs ?? [];
+  const answered = v.answered ?? [];
 
-  const asksHim = waitsForHim(t, v.questions);
-  const openQ = v.questions?.find((q) => q.task === t.id);
-  const qStall = openQ ? stallInfo(openQ.at, Date.now()) : { ageMs: 0, stalled: false };
-  const question = openQ ? button("Ответить на вопрос", "answer-it", t.id, "primary") : button("Задать вопрос", "ask", t.id);
-  // A task on Hold, and a blocked one that waits for nothing of his, says whom it waits for.
-  const waitsFor = t.status !== "done" && (held.has(t.id) || (t.status === "blocked" && !asksHim)) ? whomItWaitsFor(t) : "";
-  const st = mine ? stateOf() : null;
-  const lead = mine ? number.get(t.id) + ". " : held.has(t.id) ? "" : t.status === "done" ? (w.checked.includes(t.id) ? "✓ " : "○ ") : "? ";
-  let h = `<div class="row${chosen === t.id ? " open" : ""}${qStall.stalled ? " stalled" : ""}"><button class="head" data-act="open" data-id="${esc(t.id)}">${lead}${st ? `<span class="${st.ink}">${st.mark}</span> ` : ""}<span class="${asksHim ? "red" : ""}">${esc(t.title)}</span>${t.prs.length ? ` <span class="dim">${t.prs.map((n) => "#" + n).join(" ")}</span>` : ""}${qStall.stalled ? ` <span class="chip bad stall-badge">Застряло ${fmtAge(qStall.ageMs)}</span>` : ""}</button>`;
+  if (questions.length || shipNow.length) {
+    const parts: string[] = [];
+    if (shipNow.length) parts.push(`Passkey: ${shipNow.length}`);
+    if (questions.length) parts.push(`вопросы: ${questions.length}`);
+    h += `<p class="top-wait-note">Ждут ответа сверху экрана: ${parts.join(" · ")}</p>`;
+  }
 
-  if (waitsFor) h += `<p class="dim">${esc(waitsFor)}</p>`;
-  if (held.has(t.id)) {
-    h += `<div class="acts">${button("Запуск", "start", t.id)}</div>`;
+  if (gatesPrs.length) {
+    h += drawGatesPrs(gatesPrs, now);
   }
-  const barSteps = t.plan ? steps.filter((x) => t.plan!.labels.includes(x.label)) : steps;
-  if (mine && barSteps.length) h += `<div class="bar">${barSteps.map((x) => `<span class="${inkOf(x)}">${cellOf(x)}</span>`).join("")} <span>${esc(barOf(steps, t.plan))}</span></div>`;
-  if (chosen === t.id) {
-    h += '<div class="body">';
-    if (t.note) h += `<p>${esc(t.note)}</p>`;
-    for (const a of [...hisAsks(t), ...hisWaits(t).filter((s) => s !== waitsFor)]) h += `<p class="red">? ${esc(a)}</p>`;
-    for (const a of othersAsks(t)) if (a !== waitsFor) h += `<p class="yellow">… ${esc(a)}</p>`;
-    for (const x of steps) h += `<p class="${inkOf(x)}">${x.done ? "✓ " : x.runs ? "▶ " : x.red ? "✗ " : x.waits ? "… " : "· "}${esc(x.label)}</p>`;
-    if (t.source) h += `<p class="dim">${esc(t.source)}</p>`;
-    if (t.status !== "done" && told === t.id) h += (t.explain || "Пояснения ещё нет.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
-    if (t.status === "done" && told === t.id) h += (t.check || "Как проверить, ещё не написано.").split("\n").map((x) => `<p class="cyan">${esc(x)}</p>`).join("");
-    const b: string[] = [];
-    if (t.status === "done" && !w.checked.includes(t.id)) {
-      if (told !== t.id) b.push(button("Как проверить", "tell", t.id));
-      b.push(button("Проверил = работает", "works", t.id, "primary"));
-    }
-    if (declined.has(t.id)) b.push(button("Вернуть", "restore", t.id));
-    if (t.status !== "done" && held.has(t.id)) {
-      if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
-      if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (asksHim) b.push(question);
-    } else if (t.status !== "done") {
-      if (told !== t.id) b.push(button("Пояснить понятно", "tell", t.id));
-      if (told === t.id) b.push(button("Всё равно непонятно", "unclear", t.id));
-      if (asksHim) b.push(question);
-      if (mine && turn.has(t.id)) b.push(button("Hold", "pause", t.id));
-      if (mine && !turn.has(t.id)) b.push(button("Запуск", "start", t.id));
-      if (!mine) b.push(button("Утвердить", "approve", t.id, "primary"));
-      if ((number.get(t.id) ?? 1) > 1) b.push(button("Выше", "up", t.id));
-      if (mine && number.get(t.id)! < s.ok.length) b.push(button("Ниже", "down", t.id));
-      if (mine) b.push(button("Снять", "drop", t.id));
-      if (canDecline(t, w)) b.push(button("Отказ", "decline", t.id));
-    }
-    if (b.length) h += `<div class="acts">${b.join("")}</div>`;
-    h += "</div>";
+
+  if (!questions.length && !shipNow.length && !gatesPrs.length) {
+    h += `<div class="card empty-state"><b>Ничего не ждёт Юрия</b><p class="dim">Вопросы из meander-ask, запросы Passkey «Выпустить сейчас» и PR в TommosCRM/gates без Approve появятся здесь автоматически.</p></div>`;
   }
-  return h + "</div>";
+
+  if (answered.length) {
+    h += `<details class="fold"${foldsOpen.answered ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
+  }
+
+  const frozen = v.live.box?.stopped ?? [];
+  const verdict = v.live.box?.verdict ?? "ядра в норме";
+  h += `<div class="card hw-summary"><span class="hw-summary-text"><span class="dim">Железо:</span> ${esc(verdict)}${frozen.length ? ` · <span class="yellow">frozen ${frozen.length}</span>` : ""}</span><button class="act" data-act="tab" data-id="servers">Серверы</button></div>`;
+  return h;
 }
 
 function drawServers(v: View, now: number): string {
@@ -399,6 +361,8 @@ function drawServers(v: View, now: number): string {
   }
   if (!hosts.length) h += `<div class="card"><p class="dim">Метрики хостов ещё не собраны.</p></div>`;
   h += "</div>";
+
+  h += drawLeasesAndSlots(v, now, false);
 
   const stopped = v.live.box?.stopped ?? [];
   h += `<h2>Замороженные cgroup (${stopped.length})</h2>`;
@@ -442,14 +406,15 @@ let sending = false;
 let refused = "";
 let drawnQuestion = "";
 
-/** A press of «Задать вопрос» on its way to the server: the phone says at once what happens. */
-const pressing: Record<string, string> = {};
-/** One place for the question and for the wait of it: the questions that stand, then the tasks whose question the lead writes now. */
+/** One place for the question and for the wait of it: the questions that stand, then any awaited card still pending. */
 type Card = { id: string; title: string; question?: AskedQuestion; pressedAt?: string };
 function theCards(): Card[] {
   const stand = view?.questions ?? [];
-  const waits = Object.entries({ ...view?.awaited, ...pressing }).filter(([id]) => !stand.some((q) => q.task === id));
-  return [...stand.map((question) => ({ id: question.id, title: question.title, question })), ...waits.map(([id, pressedAt]) => ({ id, title: view!.tasks.find((t) => t.id === id)?.title ?? id, pressedAt }))];
+  const waits = Object.entries(view?.awaited ?? {}).filter(([id]) => !stand.some((q) => q.task === id));
+  return [
+    ...stand.map((question) => ({ id: question.id, title: question.title, question })),
+    ...waits.map(([id, pressedAt]) => ({ id, title: view?.tasks?.find((t) => t.id === id)?.title ?? id, pressedAt })),
+  ];
 }
 const theCard = (all = theCards()): Card | undefined => all.find((c) => c.id === asked) ?? all[0];
 /** Brings a card up at the place of the questions, on top of the page. */
@@ -461,21 +426,6 @@ function open(id: string) {
 function refuse(words: string) {
   refused = words;
   if (words) setTimeout(() => { if (refused === words) { refused = ""; drawQuestion(); } }, 10_000);
-}
-/** «Задать вопрос»: the wait stands at once; the order goes to the lead once in three minutes. */
-async function askTheLead(task: string) {
-  const before = view?.awaited?.[task];
-  refused = "";
-  if (pressing[task] || (before && Date.now() - Date.parse(before) < LATE_MS)) return open(task);
-  const at = new Date().toISOString();
-  pressing[task] = at;
-  open(task);
-  let why: string;
-  try { why = await post("/api/say", { kind: "ask", id: task }); } catch { why = "Не записано: нет связи. Нажми ещё раз."; }
-  saying = "";
-  delete pressing[task];
-  if (why) refuse(why);
-  else if (view) view.awaited = { ...view.awaited, [task]: at };
 }
 /** The question he waits for opens by itself, unless he has begun an answer to another one. */
 function takeTheView(next: View) {
@@ -659,45 +609,16 @@ function draw() {
   if (!view) return;
   drawShipNow();
   drawQuestion();
-  const v = view, w = v.words;
+  const v = view;
   const now = Date.now();
-  const byId = new Map(v.tasks.map((t) => [t.id, t]));
-  const s = sectionsOf(v.tasks, w);
-  const number = new Map(s.ok.map((id, i) => [id, i + 1]));
-  const turn = new Set(s.turn), declined = new Set(s.declined), held = new Set(s.hold);
 
   let h = drawHeader(v, now);
-
-  if (tab === "now") {
-    h += drawLeasesAndSlots(v, now, false);
-    const activeIds = s.ok.filter((id) => turn.has(id) || v.live.tasks[id]?.working || (v.leases ?? []).some((l) => l.task_id === id));
-    h += `<h2>В работе / в очереди хода (${activeIds.length})</h2>`;
-    h += activeIds.length
-      ? activeIds.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")
-      : `<p class="dim">Сейчас активных задач в ходу нет.</p>`;
-  } else if (tab === "servers") {
+  if (tab === "servers") {
     h += drawServers(v, now);
   } else if (tab === "feed") {
     h += drawFeed(v);
   } else {
-    h += drawLeasesAndSlots(v, now, true);
-    const section = (key: string, title: string, ids: string[], empty = "") => {
-      const open = foldsOpen[key] ?? defaultFolds[key] ?? true;
-      const body = ids.length
-        ? ids.map((id) => drawTaskRow(byId.get(id)!, v, s, number, turn, held, declined)).join("")
-        : empty ? `<p class="dim">${empty}</p>` : "";
-      return `<details class="fold"${open ? " open" : ""} data-fold="${key}"><summary><h2>${title} (${ids.length})</h2></summary>${body}</details>`;
-    };
-    const answered = v.answered ?? [];
-    const gatesPrs = v.gatesPrs ?? [];
-    if (gatesPrs.length) h += drawGatesPrs(gatesPrs, now);
-    if (answered.length) h += `<details class="fold"${foldsOpen.answered ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
-    h += section("ok", "Утверждено", s.ok, "Пока ничего. Нажмите задачу, потом «Утвердить».");
-    if (s.hold.length) h += section("hold", "Hold", s.hold);
-    h += section("waits", "Ждёт вашего утверждения", s.waits);
-    h += section("ready", "Готово, проверяй", s.ready);
-    h += section("done", "Завершено", s.done);
-    if (s.declined.length) h += section("declined", "Отказано", s.declined);
+    h += drawWaiting(v, now);
   }
 
   if ("PushManager" in window && "serviceWorker" in navigator && Notification.permission !== "granted") {
@@ -728,15 +649,7 @@ root.addEventListener("click", async (e) => {
   if (!b) return;
   const act = b.dataset.act!, id = b.dataset.id!;
   if (act === "tab") { tab = id as Tab; draw(); return; }
-  if (act === "open") { chosen = chosen === id ? "" : id; draw(); return; }
-  if (act === "tell") { told = id; draw(); return; }
   if (act === "push") { await turnOnPush(); draw(); return; }
-  if (act === "answer-it") { const q = view?.questions?.find((x) => x.task === id); if (q) open(q.id); return; }
-  if (act === "ask") { await askTheLead(id); draw(); return; }
-  b.disabled = true;
-  if (act === "unclear") await post("/api/say", { kind: act, id });
-  else await post("/api/press", { kind: act, id });
-  draw();
 });
 
 async function turnOnPush() {
@@ -758,7 +671,7 @@ function listen() {
   };
 }
 listen();
-setInterval(() => { beat++; draw(); }, 1000);
+setInterval(() => { draw(); }, 1000);
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
   // A tap on the push of a question, with the app already open: that question comes up.
