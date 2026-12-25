@@ -320,7 +320,8 @@ function drawWaiting(v: View, now: number): string {
   }
 
   if (answered.length) {
-    h += `<details class="fold"${foldsOpen.answered ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
+    const forceOpen = answered.some((a) => a.waitingForReply);
+    h += `<details class="fold"${foldsOpen.answered || forceOpen ? " open" : ""} data-fold="answered"><summary><h2>Отвечено (${answered.length})</h2></summary>${drawAnswered(answered)}</details>`;
   }
 
   const frozen = v.live.box?.stopped ?? [];
@@ -419,6 +420,12 @@ function theCards(): Card[] {
 const theCard = (all = theCards()): Card | undefined => all.find((c) => c.id === asked) ?? all[0];
 /** Brings a card up at the place of the questions, on top of the page. */
 function open(id: string) {
+  if (view?.answered?.some((a) => a.id === id) && !view?.questions?.some((q) => q.id === id)) {
+    tab = "waiting";
+    foldsOpen.answered = true;
+    draw();
+    return;
+  }
   if (id !== asked) { asked = id; choice = ownWords = ""; }
   drawQuestion();
   window.scrollTo?.(0, 0);
@@ -493,7 +500,17 @@ asking.onclick = async (e) => {
 
 const hourOf = (at: string) => new Date(at).toLocaleTimeString("en-GB", { timeZone: "Europe/London", hour: "2-digit", minute: "2-digit" });
 const drawAnswered = (all: AnsweredQuestion[]) =>
-  all.map((a) => `<div class="row"><p><span class="dim">${hourOf(a.answeredAt)}</span> ${esc(a.question)}</p><p class="green">${esc(a.words ?? a.answer)}</p></div>`).join("");
+  all.map((a) => {
+    const replies = a.replies ?? [];
+    const cls = a.waitingForReply ? "row thread-waiting" : replies.length ? "row thread-replied" : "row";
+    const status = a.waitingForReply
+      ? `<p class="reply-waiting" role="status"><span class="chip warn">Ждём ответа</span> Вопрос отправлен — ответ появится здесь.</p>`
+      : "";
+    const thread = replies
+      .map((r) => `<div class="thread-reply"><span class="dim">${hourOf(r.at)}${r.by ? ` · ${esc(r.by)}` : ""}</span><p class="reply-text">${esc(r.text)}</p></div>`)
+      .join("");
+    return `<div class="${cls}"><p><span class="dim">${hourOf(a.answeredAt)}</span> ${esc(a.question)}</p><p class="green">${esc(a.words ?? a.answer)}</p>${status}${thread}</div>`;
+  }).join("");
 
 function drawShipNow() {
   if (!shipNowEl) return;

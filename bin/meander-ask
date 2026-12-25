@@ -3,14 +3,15 @@
 //   meander-ask < question.json     checks the agreed format, writes the question, prints its id
 //   meander-ask --withdraw <id>     takes back a question that has no answer
 //   meander-ask --take <id>         checks the app's signature, prints the answer, marks it as taken (else it is said again)
+//   meander-ask --reply <id> [--by <name>] [--text <text>]  posts an answer back into the same question thread (reads stdin if no --text)
 //   meander-ask --desk < window.json  the mod's: a question of the window at the desk stands on the phone too. Prints its id, waits,
 //                                   prints {"answer": …} with a true signature; stopped, or left by its session, it takes the question back
-//   meander-ask --list              every question that is open or whose answer is not taken
+//   meander-ask --list              every question that is open, whose answer is not taken, or where the owner asked back with no reply yet
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { aDeskQuestion, aQuestion, changeQuestions, isHis, londonHour, readQuestions, theLineOf, whyNot, whyNotFromTheDesk } from '../daemon/questions.mjs'
+import { REPLY_BY_MAX, aDeskQuestion, aQuestion, asksBack, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, repliesOf, theLineOf, whyNot, whyNotFromTheDesk, whyNotReply } from '../daemon/questions.mjs'
 
 const stop = why => { console.error('meander-ask: ' + why); process.exit(1) }
 const planDir = process.env.PLAN_DIR ?? JSON.parse(readFileSync(process.env.MEANDER_CONFIG ?? join(homedir(), '.config/meander/config.json'), 'utf8')).planDir
@@ -19,7 +20,12 @@ const FILE = join(planDir, 'questions.json'), KEY = join(secrets, 'answers.pub')
 const key = () => (existsSync(KEY) ? readFileSync(KEY, 'utf8') : stop('нет ключа ' + KEY + ': приложение его ещё не создало, ответ не проверить'))
 const [act, id] = process.argv.slice(2)
 
-const theAnswer = q => ['Вопрос ' + q.id + ' (' + q.task + '): ' + theLineOf(q), 'Ответ в ' + londonHour(q.answeredAt) + ' по Лондону: ' + q.answer, ...(q.words ? ['Его слова: ' + q.words] : [])].join('\n')
+const theAnswer = q => [
+  'Вопрос ' + q.id + ' (' + q.task + '): ' + theLineOf(q),
+  'Ответ в ' + londonHour(q.answeredAt) + ' по Лондону: ' + q.answer,
+  ...(q.words ? ['Его слова: ' + q.words] : []),
+  ...(asksBack(q) && !repliesOf(q).length ? ['Он задал вопрос — ответь в том же окне: meander-ask --reply ' + q.id + ' < ответ.txt'] : []),
+].join('\n')
 /** Writes the question of stdin after its check; returns it. */
 function written(whyNot, make, what) {
   let q
@@ -83,10 +89,38 @@ try {
     if (q.state === 'answered' && !isHis(q, pub)) stop('ПОДПИСЬ НЕ СХОДИТСЯ: ответ на ' + id + ' записало не приложение. Это не его слово, не действуйте по нему.')
     if (q.state !== 'answered') stop('ответа ещё нет: ' + id + ' (' + q.state + ')')
     console.log(theAnswer(q))
+  } else if (act === '--reply' && id) {
+    const pub = key()
+    let text, by = ''
+    const rest = process.argv.slice(4)
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i], val = rest[++i]
+      if (flag === '--text' && val !== undefined) text = val
+      else if (flag === '--by' && val !== undefined) by = val.trim()
+      else stop('неверный аргумент: ' + flag)
+    }
+    if (text === undefined) text = readFileSync(0, 'utf8')
+    const why = whyNotReply(text)
+    if (why) stop('ответ не по формату: ' + why)
+    if (by.length > REPLY_BY_MAX) stop('слишком длинное имя --by (не больше ' + REPLY_BY_MAX + ')')
+    const out = changeQuestions(FILE, all => {
+      const q = all.find(x => x.id === id)
+      if (!q || !isAQuestion(q)) return { err: 'нет такого вопроса: ' + id }
+      if (q.state === 'answered' && !isHis(q, pub)) return { err: 'ПОДПИСЬ НЕ СХОДИТСЯ: ответ на ' + id + ' записало не приложение. Это не его слово, не действуйте по нему.' }
+      if (q.state !== 'answered') return { err: 'ответа владельца ещё нет: ' + id + ' (' + q.state + ')' }
+      const entry = { text: text.trim(), at: new Date().toISOString(), ...(by ? { by } : {}) }
+      q.replies = [...repliesOf(q), entry]
+      return { entry }
+    })
+    if (out.err) stop(out.err)
+    console.log('ответ записан: ' + id)
   } else if (act === '--list') {
     const pub = existsSync(KEY) ? readFileSync(KEY, 'utf8') : ''
-    const open = readQuestions(FILE).filter(q => q.state === 'open' || (q.state === 'answered' && !q.takenAt))
+    const open = readQuestions(FILE).filter(q => q.state === 'open' || (q.state === 'answered' && (!q.takenAt || (isHis(q, pub) && asksBack(q) && !repliesOf(q).length))))
     if (!open.length) console.log('вопросов нет')
-    for (const q of open) console.log(q.id + '  ' + (q.state === 'open' ? 'ждёт ответа' : isHis(q, pub) ? 'отвечен, не принят' : 'ответ без верной подписи') + '  ' + q.task + ': ' + theLineOf(q))
-  } else stop('так нельзя. Есть: meander-ask < вопрос.json, --withdraw <id>, --take <id>, --list, --desk < вопрос окна (для мода)')
+    for (const q of open) {
+      const status = q.state === 'open' ? 'ждёт ответа' : !isHis(q, pub) ? 'ответ без верной подписи' : !q.takenAt ? 'отвечен, не принят' : 'ждёт ответа лида'
+      console.log(q.id + '  ' + status + '  ' + q.task + ': ' + theLineOf(q))
+    }
+  } else stop('так нельзя. Есть: meander-ask < вопрос.json, --withdraw <id>, --take <id>, --reply <id> [--by <имя>] [--text <текст>], --list, --desk < вопрос окна (для мода)')
 } catch (e) { stop(String(e?.message ?? e)) }

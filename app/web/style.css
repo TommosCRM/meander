@@ -432,3 +432,32 @@ a.link-btn {
   font-size: 12.5px;
   color: var(--cyan);
 }
+.reply-waiting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 12.5px;
+  color: var(--yellow);
+}
+.thread-reply {
+  margin: 6px 0 4px 10px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--cyan);
+  background: var(--surface-2);
+  border-radius: 0 8px 8px 0;
+}
+.thread-reply .reply-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 2px 0 0;
+}
+.row.thread-waiting {
+  border-left: 3px solid var(--yellow);
+  padding-left: 8px;
+}
+.row.thread-replied {
+  border-left: 3px solid var(--cyan);
+  padding-left: 8px;
+}

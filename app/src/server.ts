@@ -16,7 +16,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, ti
 import { join } from "node:path";
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from "@simplewebauthn/server";
 import {
-  LATE_MS, type AnsweredQuestion, type AskedQuestion, type FileQuestion, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
+  LATE_MS, type AnsweredQuestion, type AskedQuestion, type FileQuestion, type QuestionReply, type Who, boxOf, oracleOf, stepsOf, theDeclineMessage, liveOf, theFileAfter, theOrderMessage, theQuestionMessage,
   theStillUnclearMessage, theAnswerMessage, soonAfter, tasksOf, waitsForHim, approvalsOf, type Live, type Press, type Task, type Words,
 } from "./plan";
 import {
@@ -26,7 +26,7 @@ import {
 import { admitSlot } from "./governor";
 import { ThePushRule, type APush } from "./push-rule";
 import { Store } from "./store";
-import { OWN_ANSWER, WORDS_MAX, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, signed, theLineOf } from "../../daemon/questions.mjs";
+import { OWN_ANSWER, REPLY_BY_MAX, REPLY_MAX, WORDS_MAX, asksBack, changeQuestions, isAQuestion, isHis, londonHour, readQuestions, repliesOf, signed, theLineOf, whyNotReply } from "../../daemon/questions.mjs";
 import { SHIP_NOW_CHANGED_MSG, SHIP_NOW_FILE, buildShipNowPayload, changeShipNow, isShipNowEntry, readShipNow, shipNowChallenge, shipNowWordsHash } from "../../daemon/ship-now.mjs";
 import {
   GATES_REPO, buildWaitingSnapshot, fetchGatesPrsWithGh, gatesPrViewOf, parseApproverLogins,
@@ -410,8 +410,21 @@ export function theApp(cfg: Config) {
       const odd = all.length - good.length, forged = open.filter((q) => q.state === "answered").length;
       view.questionsError = [odd ? `Вопросы: ${odd} не по формату, не показано` : "", forged ? `Вопросы: ${forged} с ответом без верной подписи, ответ не принят` : ""].filter(Boolean).join(". ");
       view.questions = open.map(({ id, at, task, header, question, situation, before, was, now, options, desk }) => ({ id, at, task, title: titles.get(task) || task, header, question, situation, before, was, now, options, desk }));
-      view.answered = his.filter((q) => t - Date.parse(q.answeredAt!) < ANSWERED_MS).sort((a, b) => b.answeredAt!.localeCompare(a.answeredAt!)).slice(0, 5)
-        .map((q) => ({ id: q.id, question: theLineOf(q), answer: q.answer!, words: q.words, answeredAt: q.answeredAt! }));
+      const lastAt = (q: FileQuestion) => Math.max(Date.parse(q.answeredAt!), ...repliesOf(q).map((r: QuestionReply) => Date.parse(r.at)));
+      view.answered = his.filter((q) => t - lastAt(q) < ANSWERED_MS).sort((a, b) => lastAt(b) - lastAt(a)).slice(0, 5)
+        .map((q) => {
+          const replies = repliesOf(q) as QuestionReply[];
+          const waitingForReply = asksBack(q) && replies.length === 0;
+          return {
+            id: q.id,
+            question: theLineOf(q),
+            answer: q.answer!,
+            ...(q.words !== undefined ? { words: q.words } : {}),
+            answeredAt: q.answeredAt!,
+            ...(replies.length ? { replies } : {}),
+            ...(waitingForReply ? { waitingForReply: true } : {}),
+          };
+        });
 
       // His wait ends with a question of the task, when the task asks him nothing more, and after a day.
       const waits = Object.entries(view.awaited).filter(([id, at]) => {
@@ -430,7 +443,24 @@ export function theApp(cfg: Config) {
       for (const q of his) {
         if (q.takenAt || t - (saidAt.get(q.id) ?? Date.parse(q.answeredAt!)) < SAY_AGAIN_MS) continue;
         saidAt.set(q.id, t);
-        append(theAnswerMessage(cfg.who, q, theLineOf(q), londonHour(q.answeredAt!), MEANDER_ASK));
+        append(theAnswerMessage(cfg.who, q, theLineOf(q), londonHour(q.answeredAt!), MEANDER_ASK, asksBack(q) && !repliesOf(q).length));
+      }
+      // One push per reply posted back into an answered question thread (both CLI and HTTP API paths).
+      const liveReplies: Array<{ q: FileQuestion; key: string; reply: QuestionReply }> = [];
+      for (const q of his) {
+        const rs = repliesOf(q) as QuestionReply[];
+        rs.forEach((reply, idx) => liveReplies.push({ q, key: `${q.id}:${idx}:${reply.at}`, reply }));
+      }
+      const pushedReplies = new Set<string>(JSON.parse(db.getMeta("replies_pushed") ?? "[]"));
+      const freshReplies = liveReplies.filter((x) => !pushedReplies.has(x.key));
+      if (freshReplies.length) {
+        const liveKeys = new Set(liveReplies.map((x) => x.key));
+        db.setMeta("replies_pushed", JSON.stringify([...[...pushedReplies].filter((k) => liveKeys.has(k)), ...freshReplies.map((x) => x.key)]));
+        for (const { q, key, reply } of freshReplies) {
+          if (t - Date.parse(reply.at) >= ANSWERED_MS) continue;
+          const preview = reply.text.slice(0, 200);
+          void cfg.send?.({ title: "Ответ: " + (titles.get(q.task) || q.task), body: preview, lines: [preview], url: "/?q=" + q.id, tag: key }).catch((e) => console.error("[push] not sent:", String(e).slice(0, 160)));
+        }
       }
     } catch (e) {
       view.questionsError = "Вопросы не прочитаны: " + String(e).slice(0, 140);
@@ -730,12 +760,46 @@ export function theApp(cfg: Config) {
     if (!done.q) { if (readTheQuestions()) tell(); return json({ error: done.error }, { status: done.status }); }
     // The file holds the answer now; a line that cannot be written is said again by readTheQuestions.
     // An answer to the window's question goes back into the window's call (bin/meander-ask --desk); a line only when no one takes it.
-    try { if (!done.q.desk) append(theAnswerMessage(cfg.who, done.q, theLineOf(done.q), londonHour(done.q.answeredAt!), MEANDER_ASK)); } catch (e) { console.error("[answer] not said:", String(e).slice(0, 160)); }
+    try { if (!done.q.desk) append(theAnswerMessage(cfg.who, done.q, theLineOf(done.q), londonHour(done.q.answeredAt!), MEANDER_ASK, asksBack(done.q))); } catch (e) { console.error("[answer] not said:", String(e).slice(0, 160)); }
     emitEvent({ kind: "answer", task_id: done.q.task, actor: cfg.who.owner, summary: `${cfg.who.owner} ответил: «${theLineOf(done.q)}»` });
     readTheQuestions();
     tell();
     await keepHisWords(done.q);
     return json({ ok: true });
+  }
+
+  async function replyToQuestion(req: Request, id: string): Promise<Response> {
+    if (Number(req.headers.get("content-length") ?? 0) > 16_384) return json({ error: "Слишком длинно." }, { status: 413 });
+    if (!/^q-[0-9a-f]{8}$/.test(id)) return json({ error: "Нет такого вопроса." }, { status: 400 });
+    const b = await body<{ text?: unknown; by?: unknown }>(req);
+    const why = whyNotReply(b?.text);
+    if (why) return json({ error: why }, { status: typeof b?.text === "string" && b.text.length > REPLY_MAX ? 413 : 400 });
+    let by = "";
+    if (b?.by !== undefined) {
+      if (typeof b.by !== "string") return json({ error: "Неверное поле by." }, { status: 400 });
+      by = b.by.trim();
+      if (by.length > REPLY_BY_MAX) return json({ error: `Слишком длинное имя by: не больше ${REPLY_BY_MAX} знаков.` }, { status: 400 });
+    }
+    const text = (b!.text as string).trim();
+    let done: { q?: FileQuestion; reply?: QuestionReply; error?: string; status?: number };
+    try {
+      done = changeQuestions(QUESTIONS, (all: FileQuestion[]) => {
+        const q = all.find((x) => x.id === id);
+        if (!q || !isAQuestion(q)) return { error: "Нет такого вопроса.", status: 404 };
+        if (q.state !== "answered") return { error: `На вопрос ещё нет ответа владельца (${q.state}).`, status: 409 };
+        if (!isHis(q, answerKey.pub)) return { error: "Ответ владельца без верной подписи.", status: 409 };
+        const entry: QuestionReply = { text, at: new Date(now()).toISOString(), ...(by ? { by } : {}) };
+        q.replies = [...(repliesOf(q) as QuestionReply[]), entry];
+        return { q, reply: entry };
+      });
+    } catch (e) {
+      return json({ error: String(e instanceof Error ? e.message : e).slice(0, 160) }, { status: 503 });
+    }
+    if (!done.q || !done.reply) return json({ error: done.error }, { status: done.status });
+    emitEvent({ kind: "reply", task_id: done.q.task, actor: by || "lead", summary: `${by || "lead"} ответил в ${done.q.id}: «${text.slice(0, 120)}»` });
+    readTheQuestions();
+    tell();
+    return json({ ok: true, id: done.q.id, reply: done.reply, replies: repliesOf(done.q) });
   }
 
   /** His answer stands with his other words, in the shape of a pick at the desk; `phone` is the signed record, so `isHis` proves the line alone. */
@@ -974,6 +1038,14 @@ export function theApp(cfg: Config) {
         }
         throw e;
       }
+    }
+
+    const replyMatch = path.match(/^\/api\/questions\/([^/]+)\/reply$/);
+    if (replyMatch && req.method === "POST") {
+      if (!bearerMatches(req, agentToken)) return json({ error: "unauthorized" }, { status: 401 });
+      let id = "";
+      try { id = decodeURIComponent(replyMatch[1]!); } catch { return json({ error: "Нет такого вопроса." }, { status: 400 }); }
+      return replyToQuestion(req, id);
     }
 
     // An answer to a question is the owner's word: only his own signed-in browser gives it. The machine's token, which every

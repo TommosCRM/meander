@@ -6,6 +6,8 @@ import { randomBytes, sign, verify } from 'node:crypto'
 
 export const OWN_ANSWER = 'Свой ответ'
 export const WORDS_MAX = 2000
+export const REPLY_MAX = 4000
+export const REPLY_BY_MAX = 60
 const MAX = { header: 60, question: 400, fact: 300, before: 600, was: 4000, now: 4000, label: 80, description: 300 }
 const FIELDS = ['task', 'header', 'question', 'situation', 'before', 'was', 'now', 'options']
 
@@ -119,3 +121,21 @@ export function isHis(q, publicKey) {
 }
 
 export const londonHour = at => new Date(at).toLocaleTimeString('en-GB', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
+
+/** Whether the owner's free-text answer asks a question back in the same channel. */
+export const asksBack = q => typeof q?.words === 'string' && q.words.includes('?')
+
+/** Validation reason for a reply posted back into a question thread, or null. */
+export function whyNotReply(text) {
+  if (typeof text !== 'string' || !text.trim()) return 'пустой ответ'
+  if (text.length > REPLY_MAX) return 'слишком длинно: не больше ' + REPLY_MAX + ' знаков'
+  return null
+}
+
+/** Validated reply entries stored on a question (not covered by the owner's Ed25519 signature). */
+export const repliesOf = q =>
+  Array.isArray(q?.replies)
+    ? q.replies
+        .filter(r => typeof r?.text === 'string' && r.text.trim() && typeof r?.at === 'string' && Number.isFinite(Date.parse(r.at)))
+        .map(r => ({ text: r.text, at: r.at, ...(typeof r.by === 'string' && r.by.trim() ? { by: r.by.trim().slice(0, REPLY_BY_MAX) } : {}) }))
+    : []
